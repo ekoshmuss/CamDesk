@@ -73,9 +73,12 @@ jobs:
           Copy-Item testdata/camera_sim.py C:\camera_sim.py
           $sim = Start-Process -PassThru -NoNewWindow wsl '-d Ubuntu-24.04 -u root -- bash -c "ip addr flush dev eth0; ip addr add 10.77.5.64/24 dev eth0; ip route add 224.0.0.0/4 dev eth0; exec python3 /mnt/c/camera_sim.py 10.77.5.64"'
           Start-Sleep 5
+          # Брандмауэр Hyper-V по умолчанию закрывает Linux от входящих пакетов. У камеры его нет.
+          Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -DefaultInboundAction Allow
           $env:CAMDESK_LAN = '10.77.5.64'
           .\discovery.test.exe '-test.v' '-test.run' TestForeignSubnet
           $code = $LASTEXITCODE
           ipconfig | Select-String 'IPv4'
+          wsl -d Ubuntu-24.04 -u root -- bash -c 'ip -br addr; cat /proc/net/igmp; grep -E "^(Igmp|Udp|Ip):" /proc/net/snmp; sysctl net.ipv4.conf.eth0.rp_filter net.ipv4.conf.all.rp_filter'
           $sim | Stop-Process -ErrorAction SilentlyContinue
           exit $code

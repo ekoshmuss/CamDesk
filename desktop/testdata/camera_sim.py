@@ -32,4 +32,13 @@ def onvif():
             print("onvif", peer, e, flush=True)
 
 
-threading.Thread(target=onvif).start()
+def igmp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_IGMP)
+    while True:
+        data, peer = s.recvfrom(65535)
+        print("igmp", peer[0], data[20:].hex(), flush=True)
+
+
+threading.Thread(target=igmp, daemon=True).start()
+print("камера", IP, flush=True)
+onvif()
