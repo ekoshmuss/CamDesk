@@ -46,6 +46,7 @@ func TestForeignSubnet(t *testing.T) {
 	if _, ok := find(); ok {
 		t.Fatal("камера видна без служебного процесса, проверка ничего не доказывает")
 	}
+	debug = t.Log
 	nets := networks()
 	for _, n := range nets {
 		if e := listen(n, 3*time.Second, func(ip netip.Addr) { t.Log(n.Name, "слышно", ip) }); e != nil {

@@ -84,7 +84,9 @@ func listen(n Network, limit time.Duration, seen func(netip.Addr)) error {
 		// Нулевой отправитель нужен камерам без шлюза со строгой проверкой обратного маршрута.
 		for _, from := range []netip.Addr{self, netip.IPv4Unspecified()} {
 			q := igmpQuery(from)
-			syscall.Sendto(s, q, 0, &syscall.SockaddrInet4{Addr: [4]byte{224, 0, 0, 1}})
+			if e := syscall.Sendto(s, q, 0, &syscall.SockaddrInet4{Addr: [4]byte{224, 0, 0, 1}}); e != nil && debug != nil {
+				debug(from, e)
+			}
 		}
 	}
 	buf := make([]byte, 65535)
@@ -104,6 +106,8 @@ func listen(n Network, limit time.Duration, seen func(netip.Addr)) error {
 	}
 	return nil
 }
+
+var debug func(...any)
 
 type found struct {
 	index int
