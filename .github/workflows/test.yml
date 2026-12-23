@@ -76,10 +76,10 @@ jobs:
           # Брандмауэр Hyper-V по умолчанию закрывает Linux от входящих пакетов. У камеры его нет.
           Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -DefaultInboundAction Allow
           $env:CAMDESK_LAN = '10.77.5.64'
-          pktmon filter add -t IGMP; pktmon filter add -p 3702; pktmon start --capture --pkt-size 0 --file-name C:\p.etl | Out-Null
+          pktmon start --capture --pkt-size 0 --file-name C:\p.etl | Out-Null
           .\discovery.test.exe '-test.v' '-test.run' TestForeignSubnet
           $code = $LASTEXITCODE
-          pktmon stop | Out-Null; pktmon etl2txt C:\p.etl -o C:\p.txt | Out-Null; Get-Content C:\p.txt | Select-Object -First 400
+          pktmon stop | Out-Null; pktmon etl2txt C:\p.etl -o C:\p.txt | Out-Null; Select-String -Path C:\p.txt -Pattern 'igmp|10\.77\.5|224\.0\.0' | Select-Object -First 150 | ForEach-Object Line
           ipconfig | Select-String 'IPv4'
           wsl -d Ubuntu-24.04 -u root -- bash -c 'ip -br addr; cat /proc/net/igmp; grep -E "^(Igmp|Udp|Ip):" /proc/net/snmp; sysctl net.ipv4.conf.eth0.rp_filter net.ipv4.conf.all.rp_filter'
           $sim | Stop-Process -ErrorAction SilentlyContinue

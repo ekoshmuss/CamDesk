@@ -33,10 +33,11 @@ def onvif():
 
 
 def igmp():
-    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_IGMP)
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
     while True:
-        data, peer = s.recvfrom(65535)
-        print("igmp", peer[0], data[20:].hex(), flush=True)
+        data = s.recv(65535)
+        if data[12:14] == b"\x08\x00" and data[23] == 2 or data[12:14] == b"\x08\x06":
+            print("frame", data[:60].hex(), flush=True)
 
 
 threading.Thread(target=igmp, daemon=True).start()
