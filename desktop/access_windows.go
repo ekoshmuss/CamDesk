@@ -80,11 +80,14 @@ func listen(n Network, limit time.Duration, seen func(netip.Addr)) error {
 	syscall.SetsockoptInt(s, syscall.SOL_SOCKET, 0x1006, 250) // SO_RCVTIMEO
 	syscall.SetsockoptInt(s, syscall.IPPROTO_IP, 2, 1)        // IP_HDRINCL
 	syscall.SetsockoptInet4Addr(s, syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, self.As4())
+	all := syscall.RawSockaddrInet4{Family: syscall.AF_INET, Addr: [4]byte{224, 0, 0, 1}}
+	sendto := winsock.NewProc("sendto")
 	ask := func() {
 		// Нулевой отправитель нужен камерам без шлюза со строгой проверкой обратного маршрута.
 		for _, from := range []netip.Addr{self, netip.IPv4Unspecified()} {
 			q := igmpQuery(from)
-			if e := syscall.Sendto(s, q, 0, &syscall.SockaddrInet4{Addr: [4]byte{224, 0, 0, 1}}); e != nil && debug != nil {
+			// syscall.Sendto в Go для Windows не реализован.
+			if n, _, e := sendto.Call(uintptr(s), uintptr(unsafe.Pointer(&q[0])), uintptr(len(q)), 0, uintptr(unsafe.Pointer(&all)), unsafe.Sizeof(all)); int32(n) < 0 && debug != nil {
 				debug(from, e)
 			}
 		}
