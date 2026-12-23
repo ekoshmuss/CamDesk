@@ -1,0 +1,44 @@
+name: Tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.5'
+          cache-dependency-path: desktop/go.sum
+      - name: Test and build
+        working-directory: desktop
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE) { exit 1 }
+          go test -v ./...
+          if ($LASTEXITCODE) { exit 1 }
+          go build -buildvcs=false -ldflags="-H windowsgui -s -w" -o ../CamDesk-Setup.exe .
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Update a running copy without the wizard
+        run: |
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\CamDesk Preview\CamDesk.exe'
+          Start-Process -Wait .\CamDesk-Setup.exe --update
+          Start-Sleep 5
+          $old = Get-Process CamDesk
+          $setup = Start-Process -PassThru .\CamDesk-Setup.exe --update
+          Start-Sleep 3
+          if ($setup.HasExited) { throw 'The updater did not wait for the running copy' }
+          $old | Stop-Process
+          if (-not $setup.WaitForExit(40000)) { throw 'The updater did not finish' }
+          Start-Sleep 5
+          $new = Get-Process CamDesk
+          if ($new.Path -ne $app -or $new.Id -eq $old.Id) { throw 'The new copy is not running' }
+          if ((Get-FileHash $app).Hash -ne (Get-FileHash .\CamDesk-Setup.exe).Hash) { throw 'The file was not replaced' }
+          $new | Stop-Process
