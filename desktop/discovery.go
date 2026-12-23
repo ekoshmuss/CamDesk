@@ -10,11 +10,13 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 )
 
 type Network struct {
@@ -55,12 +57,69 @@ var networks = func() []Network {
 }
 
 func parseReply(data []byte, id, source string) []Camera {
-	var body Node
-	if xml.Unmarshal(cleanXML(data), &body) != nil || body.val("Header", "RelatesTo") != id {
-		return nil
+	list, _ := parsePacket(data, id, "", source)
+	return list
+}
+
+// UUID case and URN notation vary between ONVIF implementations.
+// Compare the entire value, never a prefix.
+func correlation(id string) string {
+	s := strings.ToLower(strings.TrimSpace(id))
+	s = strings.TrimPrefix(s, "urn:uuid:")
+	s = strings.TrimPrefix(s, "uuid:")
+	return strings.TrimSuffix(strings.TrimPrefix(s, "{"), "}")
+}
+
+func parsePacket(data []byte, id, anyID, source string) ([]Camera, string) {
+	if len(data) >= 8 && string(data[4:8]) == "DHIP" {
+		list := parseDahua(data)
+		if len(list) == 0 {
+			return nil, "DHIP · нет данных устройства"
+		}
+		return list, "DHIP"
 	}
+	cleaned := cleanXML(data)
+	if len(cleaned) == 0 || cleaned[0] != '<' {
+		return nil, "не XML и не DHIP"
+	}
+	var body Node
+	if err := xml.Unmarshal(cleaned, &body); err != nil {
+		if strings.Contains(err.Error(), "encoding") {
+			return nil, "XML · неподдерживаемая кодировка"
+		}
+		return nil, "XML · ошибка формата"
+	}
+	switch body.XMLName.Local {
+	case "ProbeMatch":
+		list := sadpMatch(body)
+		if len(list) == 0 {
+			return nil, "SADP · нет пригодного адреса"
+		}
+		return list, "SADP"
+	case "Probe":
+		return nil, "запрос обнаружения"
+	case "Envelope":
+	default:
+		return nil, "прочий XML"
+	}
+	envelope := body.get("Body")
+	if envelope.get("Fault").XMLName.Local != "" {
+		return nil, "SOAP · ошибка устройства"
+	}
+	if envelope.get("Probe").XMLName.Local != "" {
+		return nil, "WS · запрос"
+	}
+	matches := envelope.get("ProbeMatches").all("ProbeMatch")
+	if len(matches) == 0 {
+		return nil, "SOAP · нет ProbeMatch"
+	}
+	ref := correlation(body.val("Header", "RelatesTo"))
+	if ref != "" && ref != correlation(id) && ref != correlation(anyID) {
+		return nil, "WS · другой идентификатор запроса"
+	}
+	knownMatch := false
 	var found []Camera
-	for _, m := range body.get("Body", "ProbeMatches").all("ProbeMatch") {
+	for _, m := range matches {
 		dev := Camera{Source: "ONVIF"}
 		types := strings.ToLower(m.val("Types"))
 		known := strings.Contains(types, "networkvideotransmitter")
@@ -91,7 +150,23 @@ func parseReply(data []byte, id, source string) []Camera {
 				dev.Hardware = val
 			}
 		}
+		// Some devices only advertise their ONVIF service URL.
+		for _, raw := range strings.Fields(m.val("XAddrs")) {
+			if u, e := url.Parse(raw); e == nil && strings.HasPrefix(strings.ToLower(u.Path), "/onvif/") {
+				known = true
+			}
+		}
 		if !known {
+			continue
+		}
+		knownMatch = true
+		if ref == "" {
+			// Uncorrelated announcements are inventory only, never login targets.
+			if a, e := netip.ParseAddr(source); e == nil && a.Is4() && (a.IsPrivate() || a.IsLinkLocalUnicast()) {
+				dev.ReportedIP = source
+				dev.Source = "ONVIF?"
+				found = append(found, dev)
+			}
 			continue
 		}
 		before := len(found)
@@ -117,7 +192,16 @@ func parseReply(data []byte, id, source string) []Camera {
 			}
 		}
 	}
-	return found
+	if !knownMatch {
+		return nil, "WS · нет признаков ONVIF"
+	}
+	if len(found) == 0 {
+		return nil, "ONVIF · адрес службы не совпал с отправителем"
+	}
+	if ref == "" {
+		return found, "ONVIF · без RelatesTo, только просмотр"
+	}
+	return found, "ONVIF"
 }
 
 func cleanMAC(raw string) string {
@@ -157,15 +241,45 @@ func vendorCamera(ip string, port int, mac string) (Camera, bool) {
 	return Camera{URL: u.String(), MAC: mac}, true
 }
 
-// Hikvision SADP. Ответ приходит на multicast-группу, поэтому виден и из чужой подсети.
+var encodingName = regexp.MustCompile(`(?i)encoding\s*=\s*["'](utf8|utf-?16(le|be)?)["']`)
+
 func cleanXML(data []byte) []byte {
-	return bytes.TrimSpace(bytes.TrimPrefix(bytes.Trim(data, "\x00 \r\n\t"), []byte{0xef, 0xbb, 0xbf}))
+	var order binary.ByteOrder
+	switch {
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe}):
+		order = binary.LittleEndian
+		data = data[2:]
+	case bytes.HasPrefix(data, []byte{0xfe, 0xff}):
+		order = binary.BigEndian
+		data = data[2:]
+	case bytes.HasPrefix(data, []byte{'<', 0}):
+		order = binary.LittleEndian
+	case bytes.HasPrefix(data, []byte{0, '<'}):
+		order = binary.BigEndian
+	}
+	if order != nil {
+		units := make([]uint16, len(data)/2)
+		for i := range units {
+			units[i] = order.Uint16(data[2*i:])
+		}
+		data = []byte(string(utf16.Decode(units)))
+	}
+	data = bytes.TrimSpace(bytes.TrimPrefix(bytes.Trim(data, "\x00 \r\n\t"), []byte{0xef, 0xbb, 0xbf}))
+	if bytes.HasPrefix(data, []byte("<?xml")) {
+		if end := bytes.Index(data, []byte("?>")); end > 0 && end < 256 && encodingName.Match(data[:end]) {
+			return append(encodingName.ReplaceAll(data[:end], []byte(`encoding="UTF-8"`)), data[end:]...)
+		}
+	}
+	return data
 }
 func parseSADP(data []byte) []Camera {
 	var m Node
 	if xml.Unmarshal(cleanXML(data), &m) != nil || m.XMLName.Local != "ProbeMatch" {
 		return nil
 	}
+	return sadpMatch(m)
+}
+func sadpMatch(m Node) []Camera {
 	port, _ := strconv.Atoi(m.val("HttpPort"))
 	dev, ok := vendorCamera(m.val("IPv4Address"), port, m.val("MAC"))
 	if !ok {
@@ -247,7 +361,10 @@ var (
 
 // Читает ответы до истечения времени. Windows сообщает о недоступном узле
 // ошибкой чтения (WSAECONNRESET), это не повод прекращать поиск.
-func receive(c *net.UDPConn, until time.Time, id, anyID string, emit func(Camera)) (packets, matched int) {
+func receive(c *net.UDPConn, until time.Time, id, anyID string, emit func(Camera)) (int, int) {
+	return receiveReport(c, until, id, anyID, emit, nil)
+}
+func receiveReport(c *net.UDPConn, until time.Time, id, anyID string, emit func(Camera), stats *packetStats) (packets, matched int) {
 	c.SetReadDeadline(until)
 	buf := make([]byte, 65535)
 	for time.Now().Before(until) {
@@ -261,12 +378,10 @@ func receive(c *net.UDPConn, until time.Time, id, anyID string, emit func(Camera
 			continue
 		}
 		packets++
-		list := parseReply(buf[:n], id, peer.IP.String())
-		if len(list) == 0 && anyID != "" {
-			list = parseReply(buf[:n], anyID, peer.IP.String())
+		list, kind := parsePacket(buf[:n], id, anyID, peer.IP.String())
+		if stats != nil {
+			stats.add(peer, kind)
 		}
-		list = append(list, parseSADP(buf[:n])...)
-		list = append(list, parseDahua(buf[:n])...)
 		if len(list) > 0 {
 			matched++
 		}
@@ -320,7 +435,11 @@ func probe(n Network, emit func(Camera), warn, diag func(string)) bool {
 	var wg sync.WaitGroup
 	sockets := map[int]*net.UDPConn{}
 	read := func(conn *net.UDPConn) {
-		packets, matched := receive(conn, until, id, anyID, emit)
+		stats := newPacketStats()
+		packets, matched := receiveReport(conn, until, id, anyID, emit, stats)
+		if packets > 0 {
+			diag(n.Name + " · разбор UDP " + strconv.Itoa(conn.LocalAddr().(*net.UDPAddr).Port) + " · " + stats.summary())
+		}
 		diag(fmt.Sprintf("%s · UDP %d · пакетов %d · распознано ответов %d", n.Name, conn.LocalAddr().(*net.UDPAddr).Port, packets, matched))
 	}
 	nic, err := net.InterfaceByIndex(n.Index)
@@ -486,4 +605,30 @@ func search(ranges []string) (Result, error) {
 		return a.URL+a.Source+a.MAC < b.URL+b.Source+b.MAC
 	})
 	return result, nil
+}
+
+// Log only aggregate counts, without addresses, identifiers or packet contents.
+type packetStats struct {
+	sources map[string]bool
+	kinds   map[string]int
+}
+
+func newPacketStats() *packetStats { return &packetStats{map[string]bool{}, map[string]int{}} }
+func (s *packetStats) add(peer *net.UDPAddr, kind string) {
+	if len(s.sources) < 1024 {
+		s.sources[peer.IP.String()] = true
+	}
+	port := map[int]string{3702: "3702", 37020: "37020", 37810: "37810"}[peer.Port]
+	if port == "" {
+		port = "другой"
+	}
+	s.kinds["порт "+port+" / "+kind]++
+}
+func (s *packetStats) summary() string {
+	var parts []string
+	for k, n := range s.kinds {
+		parts = append(parts, fmt.Sprintf("%s × %d", k, n))
+	}
+	sort.Strings(parts)
+	return fmt.Sprintf("IP-источников %d · %s", len(s.sources), strings.Join(parts, ", "))
 }

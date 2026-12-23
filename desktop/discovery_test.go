@@ -113,3 +113,45 @@ func TestInventoryOnly(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestDiscoveryFormats(t *testing.T) {
+	const id = "urn:uuid:12345678-abcd-4123-9654-123456789abc"
+	const ip = "192.168.10.8"
+	packet := func(ref string) []byte {
+		return []byte(`<?xml version="1.0" encoding="UTF8"?><Envelope><Header><RelatesTo>` + ref + `</RelatesTo></Header><Body><ProbeMatches><ProbeMatch><Types>tds:Device</Types><XAddrs>http://192.168.10.8/onvif/device_service</XAddrs></ProbeMatch></ProbeMatches></Body></Envelope>`)
+	}
+	for _, ref := range []string{id, "UUID:12345678-ABCD-4123-9654-123456789ABC", "{12345678-abcd-4123-9654-123456789abc}"} {
+		list, why := parsePacket(packet(ref), "different", id, ip)
+		if len(list) != 1 || list[0].URL == "" {
+			t.Fatal(why, list)
+		}
+	}
+	list, why := parsePacket(packet(""), id, "", ip)
+	if len(list) != 1 || list[0].URL != "" || list[0].ReportedIP != ip {
+		t.Fatal(why, list)
+	}
+	if list, _ := parsePacket(packet(id+"-other"), id, "", ip); len(list) != 0 {
+		t.Fatal(list)
+	}
+	var wide = []byte{255, 254}
+	for _, b := range packet(id) {
+		wide = append(wide, b, 0)
+	}
+	if list, why := parsePacket(wide, id, "", ip); len(list) != 1 {
+		t.Fatal(why)
+	}
+}
+func TestRejectedPacketCounts(t *testing.T) {
+	s := newPacketStats()
+	for i := 0; i < 24; i++ {
+		body := []byte(`<Envelope><Header><RelatesTo>test</RelatesTo></Header><Body><ProbeMatches><ProbeMatch><Types>Printer</Types></ProbeMatch></ProbeMatches></Body></Envelope>`)
+		list, why := parsePacket(body, "test", "", "192.168.0.10")
+		if len(list) > 0 {
+			t.Fatal("non-camera accepted")
+		}
+		s.add(&net.UDPAddr{IP: net.IPv4(192, 168, 0, byte(10+i%3)), Port: 3702}, why)
+	}
+	if s.summary() != "IP-источников 3 · порт 3702 / WS · нет признаков ONVIF × 24" {
+		t.Fatal(s.summary())
+	}
+}

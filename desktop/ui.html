@@ -93,13 +93,19 @@ async function scan(python=false,extra=[]){
  cams=cams.filter(x=>x.manual)
  go(4)
  try{
- const r=await request(python?{Op:'pythonDiscovery'}:{Op:'discover',Ranges:extra})
+ let r,fallback=false
+ if(python){
+  try{r=await request({Op:'pythonDiscovery'})}
+  catch(e){record(e.message);fallback=true}
+ }
+ if(!r)r=await request({Op:'discover',Ranges:extra})
  const found=merge(r.Devices)
  cams=found.concat(cams.filter(m=>!found.some(x=>x.urls.includes(m.URL))))
  last=(r.Sent||found.length)?'Найдено устройств: '+found.length+'　 ·　 IPv4-интерфейсов: '+r.Sent+'　 ·　 '+time()+(found.some(d=>d.Foreign)?'　 ·　 Из других подсетей: '+found.filter(d=>d.Foreign).length:''):'Запрос не отправлен. Проверьте сетевые подключения.'
- if(python)last+=' · Python'
+ if(python)last+=fallback?' · Python недоступен, выполнен встроенный поиск':' · Python'
  for(const line of r.Diagnostics||[])record(line)
  for(const warning of r.Warnings||[])record(warning)
+ if(!found.length&&r.Diagnostics?.some(x=>x.includes('разбор UDP')))last+=' · Пакеты получены. См. «разбор UDP» в журнале.'
  if(r.Warnings?.length)last+=" · Подробности ошибок в журнале"
  if(r.Failed)last+='　 ·　 Ошибок отправки: '+r.Failed
  }catch(e){last=e.message}
@@ -111,10 +117,10 @@ function renderList(){
  cams.forEach((d,j)=>{
  const cells=[d.brand||d.Name||'—',d.model||d.Hardware||'—',d.URL?new URL(d.URL).host:(d.ReportedIP||'Без IP'),d.MAC||'—']
  if(!cells.join(' ').toLowerCase().includes(filter.toLowerCase())&&!(mac(filter).length>=4&&mac(d.MAC).includes(mac(filter))))return
- rows.push([...cells.map(esc),(d.Kind?pill(esc(d.Kind))+' ':'')+pill(d.manual?'Вручную':d.sources.map(x=>({SADP:'Hikvision',DHIP:'Dahua'})[x]||esc(x)).join(' + '),d.manual?'neutral':'ok')+(d.Foreign?' '+pill('Другая подсеть','warn'):'')+(d.Inactive?' '+pill('Не активирована','warn'):'')+(d.twin?' '+pill('Одинаковый IP','warn'):''),'<span class="chev">›</span>'])
+ rows.push([...cells.map(esc),(d.Kind?pill(esc(d.Kind))+' ':'')+pill(d.manual?'Вручную':d.sources.map(x=>({SADP:'Hikvision',DHIP:'Dahua','ONVIF?':'ONVIF · только просмотр'})[x]||esc(x)).join(' + '),d.manual?'neutral':'ok')+(d.Foreign?' '+pill('Другая подсеть','warn'):'')+(d.Inactive?' '+pill('Не активирована','warn'):'')+(d.twin?' '+pill('Одинаковый IP','warn'):''),'<span class="chev">›</span>'])
  actions.push('openCamera('+j+')')
  })
- return rows.length?table(['Производитель / имя','Модель','Адрес','MAC','Источник',''],rows,actions):panel('<div class="empty">'+icon('cam')+'<h2>'+(filter?'Нет совпадений':last?'Нет устройств в списке':'Устройств пока нет')+'</h2><p>'+(filter?'Измените строку поиска.':last?'Закройте другие программы поиска и повторите попытку. Проверьте входящие правила CamDesk в частной сети Windows. Подробности в журнале.':'Нажмите «Поиск камер». Выбирать подсеть не нужно.')+'</p></div>')
+ return rows.length?table(['Производитель / имя','Модель','Адрес','MAC','Источник',''],rows,actions):panel('<div class="empty">'+icon('cam')+'<h2>'+(filter?'Нет совпадений':last?'Нет устройств в списке':'Устройств пока нет')+'</h2><p>'+(filter?'Измените строку поиска.':last?'Откройте журнал и проверьте строки «разбор UDP». Если пакетов нет, проверьте доступ CamDesk к частной сети Windows.':'Нажмите «Поиск камер». Выбирать подсеть не нужно.')+'</p></div>')
 }
 async function add(){
  try{
