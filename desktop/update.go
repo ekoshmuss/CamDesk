@@ -20,6 +20,9 @@ const version = "0.4.0"
 const repo = "ekoshmuss/CamDesk"
 const asset = "CamDesk-Setup.exe"
 
+// Владелец ekoshmuss и github-actions[bot], от имени которого релиз публикует release.yml.
+var trusted = map[int64]bool{18554654: true, 41898282: true}
+
 var httpClient = &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 	if len(via) > 5 || r.URL.Scheme != "https" || !(r.URL.Host == "github.com" || r.URL.Host == "release-assets.githubusercontent.com" || r.URL.Host == "objects.githubusercontent.com") {
 		return errors.New("Неизвестный источник файла")
@@ -76,7 +79,7 @@ func releaseContext(parent context.Context) (Update, error) {
 		return Update{}, fmt.Errorf("GitHub HTTP %d", r.StatusCode)
 	}
 	var rel Release
-	if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&rel) != nil || rel.Author.ID != 18554654 {
+	if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&rel) != nil || !trusted[rel.Author.ID] {
 		return Update{}, errors.New("Не удалось подтвердить автора релиза.")
 	}
 	if !newer(rel.Tag) {

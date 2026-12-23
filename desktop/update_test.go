@@ -47,6 +47,10 @@ func TestUpdate(t *testing.T) {
 	if _, e = download(u); e == nil {
 		t.Fatal("digest")
 	}
+	author = 41898282
+	if _, e = checkRelease(); e != nil {
+		t.Fatal("actions author", e)
+	}
 	author = 1
 	if _, e = checkRelease(); e == nil {
 		t.Fatal("author")
