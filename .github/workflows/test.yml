@@ -26,7 +26,7 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           go build -buildvcs=false -ldflags="-H windowsgui -s -w" -o ../CamDesk-Setup.exe .
           if ($LASTEXITCODE) { exit 1 }
-      - name: Update a running copy without the wizard
+      - name: Single instance and update without the wizard
         timeout-minutes: 4
         run: |
           $app = Join-Path $env:LOCALAPPDATA 'Programs\CamDesk Preview\CamDesk.exe'
@@ -35,6 +35,9 @@ jobs:
           if (-not $first.WaitForExit(40000)) { throw 'The first install did not finish' }
           Start-Sleep 5
           $old = Get-Process CamDesk
+          $second = Start-Process -PassThru $app
+          if (-not $second.WaitForExit(10000)) { throw 'A second copy is running' }
+          if ($old.HasExited -or @(Get-Process CamDesk).Count -ne 1) { throw 'The first copy did not stay alone' }
           $setup = Start-Process -PassThru .\CamDesk-Setup.exe --update
           Start-Sleep 3
           if ($setup.HasExited) { throw 'The updater did not wait for the running copy' }
