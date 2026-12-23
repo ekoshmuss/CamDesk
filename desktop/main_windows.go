@@ -3,9 +3,11 @@ package main
 import (
 	_ "embed"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	web "github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,7 +86,7 @@ func main() {
 	}
 	dest := filepath.Join(root, "Programs", "CamDesk Preview", "CamDesk.exe")
 	setup := !strings.EqualFold(exe, dest)
-	title := "CamDesk  " + version + "   •   Предпросмотр"
+	title := "CamDesk  " + version + "   •   ONVIF"
 	width, height := 1240, 790
 	if setup {
 		title = "Установка " + title
@@ -113,6 +115,31 @@ func main() {
 			return ""
 		})
 	} else {
+		w.Bind("networks", networks)
+		w.Bind("normalize", func(address string) (string, error) {
+			u, e := endpoint(address)
+			if e != nil {
+				return "", e
+			}
+			return u.String(), nil
+		})
+		w.Bind("cameraTask", func(q Request) {
+			go func() {
+				var data any
+				var err error
+				if q.Op == "discover" {
+					data = search()
+				} else {
+					data, err = q.run()
+				}
+				message := ""
+				if err != nil {
+					message = err.Error()
+				}
+				output, _ := json.Marshal([]any{data, message})
+				w.Dispatch(func() { w.Eval("completeTask(..." + string(output) + ")") })
+			}()
+		})
 		w.Bind("updateApp", func(want string) {
 			go func() {
 				u, e := checkRelease()
@@ -143,4 +170,21 @@ func main() {
 	page = strings.ReplaceAll(page, "__VERSION__", version)
 	w.SetHtml(page)
 	w.Run()
+}
+
+func init() {
+	selectInterface = func(c *net.UDPConn, ip net.IP) error {
+		raw, e := c.SyscallConn()
+		if e != nil {
+			return e
+		}
+		var se error
+		e = raw.Control(func(fd uintptr) {
+			se = syscall.SetsockoptInet4Addr(syscall.Handle(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, [4]byte(ip.To4()))
+		})
+		if e != nil {
+			return e
+		}
+		return se
+	}
 }
