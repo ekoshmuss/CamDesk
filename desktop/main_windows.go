@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -31,7 +32,7 @@ func msg(s string) {
 	body, _ := windows.UTF16PtrFromString(s)
 	windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(body)), uintptr(unsafe.Pointer(title)), 16)
 }
-func install(exe, dest string, desktop, menu, auto bool) error {
+func installFile(exe, dest string) error {
 	if e := os.MkdirAll(filepath.Dir(dest), 0755); e != nil {
 		return e
 	}
@@ -58,6 +59,12 @@ func install(exe, dest string, desktop, menu, auto bool) error {
 	if e = os.Rename(tmp.Name(), dest); e != nil {
 		return fmt.Errorf("Закройте CamDesk и повторите установку. %v", e)
 	}
+	return nil
+}
+func install(exe, dest string, desktop, menu, auto bool) error {
+	if e := installFile(exe, dest); e != nil {
+		return e
+	}
 	script := `$ErrorActionPreference='Stop'
  $shell=New-Object -ComObject WScript.Shell
  function Shortcut($folder,$enabled){
@@ -70,13 +77,26 @@ func install(exe, dest string, desktop, menu, auto bool) error {
 	cmd := exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.Env = append(os.Environ(), "CAMDESK_PATH="+dest)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if e = cmd.Run(); e != nil {
+	if e := cmd.Run(); e != nil {
 		return fmt.Errorf("Файл установлен, но не удалось создать ярлыки. Запуск вручную из %s", dest)
 	}
 	return nil
 }
+
+// Обновление без мастера: ярлыки остаются прежними, прежняя версия закрывается за это время сама.
+func replaceApp(exe, dest string, limit time.Duration) (e error) {
+	for until := time.Now().Add(limit); ; time.Sleep(500 * time.Millisecond) {
+		if e = installFile(exe, dest); e == nil || time.Now().After(until) {
+			return e
+		}
+	}
+}
 func main() {
 	runtime.LockOSThread()
+	if len(os.Args) == 4 && os.Args[1] == "--net" {
+		holdAddresses(os.Args[2], os.Args[3])
+		return
+	}
 	root, e := os.UserCacheDir()
 	if e != nil {
 		msg(e.Error())
@@ -89,6 +109,15 @@ func main() {
 	}
 	dest := filepath.Join(root, "Programs", "CamDesk Preview", "CamDesk.exe")
 	setup := !strings.EqualFold(exe, dest)
+	if setup && len(os.Args) == 2 && os.Args[1] == "--update" {
+		if e := replaceApp(exe, dest, 30*time.Second); e != nil {
+			msg("Обновление не установлено. Прежняя версия сохранена.\n" + e.Error())
+		}
+		if e := exec.Command(dest).Start(); e != nil {
+			msg(e.Error())
+		}
+		return
+	}
 	title := "CamDesk  " + version + "   •   ONVIF"
 	width, height := 1240, 790
 	profile := "WebView"
@@ -121,19 +150,15 @@ func main() {
 		})
 	} else {
 		w.Bind("networks", networks)
-		w.Bind("normalize", func(address string) (string, error) {
-			u, e := endpoint(address)
-			if e != nil {
-				return "", e
-			}
-			return u.String(), nil
-		})
+		w.Bind("normalize", addresses)
 		w.Bind("cameraTask", func(q Request) {
 			go func() {
 				var data any
 				var err error
 				if q.Op == "discover" {
-					data = search()
+					data, err = search(q.Ranges)
+				} else if q.Op == "access" {
+					data, err = openAccess(q.Token, q.Ranges)
 				} else {
 					data, err = q.run()
 				}
@@ -183,8 +208,8 @@ func main() {
 							if e != nil {
 								os.Remove(path)
 							} else {
-								report("SHA-256 совпадает. Запуск установщика Windows…")
-								cmd := exec.Command(path)
+								report("SHA-256 совпадает. Установка и перезапуск CamDesk…")
+								cmd := exec.Command(path, "--update")
 								if e = cmd.Start(); e == nil {
 									w.Dispatch(w.Terminate)
 									return
