@@ -94,7 +94,7 @@ func replaceApp(exe, dest string, limit time.Duration) (e error) {
 func main() {
 	runtime.LockOSThread()
 	if len(os.Args) == 2 && os.Args[1] == "--local-discovery" {
-		r, err := collect(nil, false)
+		r, err := search(nil)
 		if err != nil || json.NewEncoder(os.Stdout).Encode(r) != nil {
 			os.Exit(1)
 		}

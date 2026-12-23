@@ -24,11 +24,13 @@ type Network struct {
 type Camera struct {
 	URL, Name, Hardware, Source, MAC, Kind string
 	Foreign, Inactive                      bool
+	ReportedIP                             string
 }
 type Result struct {
 	Devices      []Camera
 	Sent, Failed int
 	Warnings     []string
+	Diagnostics  []string
 }
 
 const searchTime = 5 * time.Second
@@ -54,7 +56,7 @@ var networks = func() []Network {
 
 func parseReply(data []byte, id, source string) []Camera {
 	var body Node
-	if xml.Unmarshal(data, &body) != nil || body.val("Header", "RelatesTo") != id {
+	if xml.Unmarshal(cleanXML(data), &body) != nil || body.val("Header", "RelatesTo") != id {
 		return nil
 	}
 	var found []Camera
@@ -93,7 +95,11 @@ func parseReply(data []byte, id, source string) []Camera {
 			continue
 		}
 		before := len(found)
+		declared := m.val("XAddrs") == ""
 		for _, raw := range strings.Fields(m.val("XAddrs")) {
+			if advertised, err := url.Parse(raw); err == nil && advertised.Hostname() == source {
+				declared = true
+			}
 			u, e := endpoint(raw)
 			if e != nil || u.Hostname() != source {
 				continue
@@ -101,15 +107,25 @@ func parseReply(data []byte, id, source string) []Camera {
 			dev.URL = u.String()
 			found = append(found, dev)
 		}
-		if before == len(found) && dev.MAC != "" {
-			found = append(found, dev)
+		if before == len(found) {
+			// Never log into a different host on the strength of a discovery response.
+			if a, err := netip.ParseAddr(source); declared && err == nil && a.Is4() && a.IsGlobalUnicast() {
+				dev.ReportedIP = a.String()
+			}
+			if dev.MAC != "" || dev.ReportedIP != "" {
+				found = append(found, dev)
+			}
 		}
 	}
 	return found
 }
 
 func cleanMAC(raw string) string {
-	hw, e := net.ParseMAC(strings.TrimSpace(raw))
+	raw = strings.TrimSpace(raw)
+	if len(raw) == 12 {
+		raw = raw[:2] + ":" + raw[2:4] + ":" + raw[4:6] + ":" + raw[6:8] + ":" + raw[8:10] + ":" + raw[10:]
+	}
+	hw, e := net.ParseMAC(raw)
 	if e != nil || len(hw) != 6 || hw[0]&1 != 0 || hw.String() == "00:00:00:00:00:00" {
 		return ""
 	}
@@ -129,6 +145,10 @@ func vendorCamera(ip string, port int, mac string) (Camera, bool) {
 	}
 	u, e := endpoint("http://" + ip)
 	if e != nil {
+		// Discovery and eligibility for management are separate decisions.
+		if mac != "" && addr.IsGlobalUnicast() {
+			return Camera{MAC: mac, ReportedIP: ip}, true
+		}
 		return Camera{}, false
 	}
 	if port != 80 {
@@ -138,9 +158,12 @@ func vendorCamera(ip string, port int, mac string) (Camera, bool) {
 }
 
 // Hikvision SADP. Ответ приходит на multicast-группу, поэтому виден и из чужой подсети.
+func cleanXML(data []byte) []byte {
+	return bytes.TrimSpace(bytes.TrimPrefix(bytes.Trim(data, "\x00 \r\n\t"), []byte{0xef, 0xbb, 0xbf}))
+}
 func parseSADP(data []byte) []Camera {
 	var m Node
-	if xml.Unmarshal(data, &m) != nil || m.XMLName.Local != "ProbeMatch" {
+	if xml.Unmarshal(cleanXML(data), &m) != nil || m.XMLName.Local != "ProbeMatch" {
 		return nil
 	}
 	port, _ := strconv.Atoi(m.val("HttpPort"))
@@ -172,7 +195,7 @@ func parseDahua(data []byte) []Camera {
 			DeviceInfo struct {
 				IPv4Address                                      struct{ IPAddress string }
 				DeviceType, Vendor, MacAddress, MAC, DeviceClass string
-				HttpPort                                         int
+				HttpPort                                         json.RawMessage
 			}
 		}
 	}
@@ -187,7 +210,8 @@ func parseDahua(data []byte) []Camera {
 	if cleanMAC(mac) == "" {
 		mac = d.MAC
 	}
-	dev, ok := vendorCamera(d.IPv4Address.IPAddress, d.HttpPort, mac)
+	port, _ := strconv.Atoi(strings.Trim(string(d.HttpPort), "\""))
+	dev, ok := vendorCamera(d.IPv4Address.IPAddress, port, mac)
 	if !ok {
 		return nil
 	}
@@ -223,7 +247,7 @@ var (
 
 // Читает ответы до истечения времени. Windows сообщает о недоступном узле
 // ошибкой чтения (WSAECONNRESET), это не повод прекращать поиск.
-func receive(c *net.UDPConn, until time.Time, id, anyID string, emit func(Camera)) {
+func receive(c *net.UDPConn, until time.Time, id, anyID string, emit func(Camera)) (packets, matched int) {
 	c.SetReadDeadline(until)
 	buf := make([]byte, 65535)
 	for time.Now().Before(until) {
@@ -236,16 +260,21 @@ func receive(c *net.UDPConn, until time.Time, id, anyID string, emit func(Camera
 			time.Sleep(time.Millisecond)
 			continue
 		}
+		packets++
 		list := parseReply(buf[:n], id, peer.IP.String())
 		if len(list) == 0 && anyID != "" {
 			list = parseReply(buf[:n], anyID, peer.IP.String())
 		}
 		list = append(list, parseSADP(buf[:n])...)
 		list = append(list, parseDahua(buf[:n])...)
+		if len(list) > 0 {
+			matched++
+		}
 		for _, dev := range list {
 			emit(dev)
 		}
 	}
+	return
 }
 
 // Адреса узлов сети для прямого опроса. Крупная сеть урезается до /22 вокруг узла.
@@ -272,7 +301,7 @@ func sweep(c *net.UDPConn, list []netip.Addr, id string) {
 	}
 }
 
-func probe(n Network, direct bool, emit func(Camera), warn func(string)) bool {
+func probe(n Network, emit func(Camera), warn, diag func(string)) bool {
 	report := func(protocol string, e error) { warn(n.Name + " · " + protocol + " · " + e.Error()) }
 	ip := net.ParseIP(n.IP).To4()
 	c, e := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
@@ -289,38 +318,78 @@ func probe(n Network, direct bool, emit func(Camera), warn func(string)) bool {
 	anyID := "urn:uuid:" + uuid()
 	until := time.Now().Add(searchTime)
 	var wg sync.WaitGroup
-	if nic, e := net.InterfaceByIndex(n.Index); e == nil {
+	sockets := map[int]*net.UDPConn{}
+	read := func(conn *net.UDPConn) {
+		packets, matched := receive(conn, until, id, anyID, emit)
+		diag(fmt.Sprintf("%s · UDP %d · пакетов %d · распознано ответов %d", n.Name, conn.LocalAddr().(*net.UDPAddr).Port, packets, matched))
+	}
+	nic, err := net.InterfaceByIndex(n.Index)
+	if err != nil {
+		report("адаптер", err)
+	} else {
 		for _, group := range []*net.UDPAddr{groupSADP, groupDahua} {
-			l, e := net.ListenMulticastUDP("udp4", nic, group)
-			if e != nil {
-				report("UDP "+strconv.Itoa(group.Port), e)
+			l, err := net.ListenMulticastUDP("udp4", nic, group)
+			if err != nil {
+				report("не удалось слушать UDP "+strconv.Itoa(group.Port), err)
 				continue
 			}
 			defer l.Close()
+			sockets[group.Port] = l
 			wg.Add(1)
-			go func() { defer wg.Done(); receive(l, until, id, anyID, emit) }()
+			go func() { defer wg.Done(); read(l) }()
 		}
 	}
-	send := func() bool {
-		_, e := c.WriteToUDP(wsProbe(id, videoType), groupWS)
-		// Часть камер отвечает только на запрос без указания типа.
-		_, anyErr := c.WriteToUDP(wsProbe(anyID, ""), groupWS)
-		_, hikErr := c.WriteToUDP([]byte(`<?xml version="1.0" encoding="utf-8"?><Probe><Uuid>`+strings.ToUpper(uuid())+`</Uuid><Types>inquiry</Types></Probe>`), groupSADP)
-		_, dhErr := c.WriteToUDP(dahuaPacket(`{"method":"DHDiscover.search","params":{"mac":"","uni":1}}`+"\n"), groupDahua)
-		return e == nil || anyErr == nil || hikErr == nil || dhErr == nil
+	// Use the manufacturer's own discovery socket for both sending and receiving.
+	// Keep WS-Discovery on a separate ephemeral port for unicast replies.
+	send := func(conn *net.UDPConn, group *net.UDPAddr, msg []byte, label string) bool {
+		if _, err := conn.WriteToUDP(msg, group); err != nil {
+			report(label, err)
+			return false
+		}
+		return true
 	}
-	if !send() {
-		wg.Wait()
-		return false
+	messages := []struct {
+		group *net.UDPAddr
+		label string
+		data  []byte
+	}{
+		{groupWS, "ONVIF", wsProbe(id, videoType)},
+		{groupWS, "WS-Discovery", wsProbe(anyID, "")},
+		{groupSADP, "SADP", []byte(`<?xml version="1.0" encoding="utf-8"?><Probe><Uuid>` + strings.ToUpper(uuid()) + `</Uuid><Types>inquiry</Types></Probe>`)},
+		{groupDahua, "DHIP", dahuaPacket(`{"method":"DHDiscover.search","params":{"mac":"","uni":0}}` + "\n")},
 	}
-	retry := time.AfterFunc(650*time.Millisecond, func() { send() })
-	defer retry.Stop()
-	if p, e := netip.ParsePrefix(n.IP + "/" + strings.Split(n.Subnet, "/")[1]); direct && e == nil && (p.Addr().IsPrivate() || p.Addr().IsLinkLocalUnicast()) {
-		go sweep(c, hosts(p, p.Addr()), id)
+	var sent bool
+	var ports []string
+	for _, q := range messages {
+		conn := sockets[q.group.Port]
+		if conn == nil {
+			conn = c
+		}
+		if !send(conn, q.group, q.data, q.label) {
+			continue
+		}
+		sent = true
+		ports = append(ports, fmt.Sprintf("%s %d", q.label, conn.LocalAddr().(*net.UDPAddr).Port))
 	}
-	receive(c, until, id, anyID, emit)
+	diag(n.Name + " · исходящие порты: " + strings.Join(ports, ", "))
+	if sent {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(650 * time.Millisecond)
+			for _, q := range messages {
+				// Also support firmware expecting a reply to the sender's dynamic port.
+				data := q.data
+				if q.group == groupDahua {
+					data = dahuaPacket(`{"method":"DHDiscover.search","params":{"mac":"","uni":1}}` + "\n")
+				}
+				send(c, q.group, data, q.label)
+			}
+		}()
+		read(c)
+	}
 	wg.Wait()
-	return true
+	return sent
 }
 
 // Подсети за маршрутизатором, указанные пользователем. Multicast туда не проходит.
@@ -357,8 +426,7 @@ func local(ip netip.Addr, nets []Network) bool {
 	}
 	return false
 }
-func search(ranges []string) (Result, error) { return collect(ranges, true) }
-func collect(ranges []string, direct bool) (Result, error) {
+func search(ranges []string) (Result, error) {
 	result := Result{Devices: []Camera{}}
 	extra, e := parseRanges(ranges)
 	if e != nil {
@@ -370,7 +438,10 @@ func collect(ranges []string, direct bool) (Result, error) {
 	var mu sync.Mutex
 	emit := func(dev Camera) {
 		if dev.URL == "" {
-			if dev.MAC == "" {
+			if ip, e := netip.ParseAddr(dev.ReportedIP); e == nil {
+				dev.Foreign = !local(ip, nets)
+			}
+			if dev.MAC == "" && dev.ReportedIP == "" {
 				return
 			}
 		} else {
@@ -386,13 +457,13 @@ func collect(ranges []string, direct bool) (Result, error) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		seen[dev.Source+dev.MAC+dev.URL] = dev
+		seen[dev.Source+"|"+dev.MAC+"|"+dev.URL+"|"+dev.ReportedIP] = dev
 	}
 	for _, nic := range nets {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sent := probe(nic, direct, emit, func(message string) { mu.Lock(); result.Warnings = append(result.Warnings, message); mu.Unlock() })
+			sent := probe(nic, emit, func(message string) { mu.Lock(); result.Warnings = append(result.Warnings, message); mu.Unlock() }, func(message string) { mu.Lock(); result.Diagnostics = append(result.Diagnostics, message); mu.Unlock() })
 			mu.Lock()
 			defer mu.Unlock()
 			if sent {

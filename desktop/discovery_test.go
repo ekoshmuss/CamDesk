@@ -1,8 +1,10 @@
 package main
 
 import (
+	"net"
 	"net/netip"
 	"testing"
+	"time"
 )
 
 func TestReply(t *testing.T) {
@@ -75,5 +77,39 @@ func TestRecorder(t *testing.T) {
 	}
 	if len(parseReply(data, "req", "10.0.1.3")) != 0 {
 		t.Fatal("partial ID")
+	}
+}
+
+func TestSegmentReplies(t *testing.T) {
+	// Loopback only. The addresses advertised by the fixtures aren't contacted.
+	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	sender, err := net.DialUDP("udp4", nil, receiver.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	for _, packet := range [][]byte{
+		[]byte("\xef\xbb\xbf<ProbeMatch><IPv4Address>192.168.70.10</IPv4Address><MAC>AABBCCDDEE01</MAC></ProbeMatch>\x00"),
+		dahuaPacket(`{"method":"client.notifyDevInfo","params":{"deviceInfo":{"DeviceType":"NVR","HttpPort":"8088","IPv4Address":{"IPAddress":"10.200.7.45"}}}}`),
+		[]byte("<Probe/>"),
+	} {
+		if _, err = sender.Write(packet); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []Camera
+	n, m := receive(receiver, time.Now().Add(350*time.Millisecond), "one", "two", func(d Camera) { got = append(got, d) })
+	if n != 3 || m != 2 || len(got) != 2 || got[0].MAC != "aa:bb:cc:dd:ee:01" || got[1].URL != "http://10.200.7.45:8088/onvif/device_service" {
+		t.Fatal(n, m, got)
+	}
+}
+func TestInventoryOnly(t *testing.T) {
+	got := parseSADP([]byte("<ProbeMatch><IPv4Address>192.0.2.45</IPv4Address><MAC>aa-bb-cc-dd-ee-02</MAC></ProbeMatch>"))
+	if len(got) != 1 || got[0].URL != "" || got[0].ReportedIP != "192.0.2.45" {
+		t.Fatal(got)
 	}
 }

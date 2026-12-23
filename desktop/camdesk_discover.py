@@ -29,11 +29,11 @@ def main():
             print(json.dumps(report))
             return
         print("Интерфейсы:", report["Sent"], "Ошибки отправки:", report["Failed"])
-        for warning in report.get("Warnings") or []:
+        for warning in (report.get("Diagnostics") or []) + (report.get("Warnings") or []):
             print(warning, file=sys.stderr)
         for item in report["Devices"]:
             fields = [item["Source"], item.get("Kind"), item["Name"], item["Hardware"],
-                      urlsplit(item["URL"]).hostname or "Без IP", item["MAC"]]
+                      urlsplit(item["URL"]).hostname or item.get("ReportedIP") or "Без IP", item["MAC"]]
             print(" | ".join("".join(c for c in str(s) if c.isprintable()) for s in fields if s))
         if not report["Devices"]:
             print("Ответов от камер и регистраторов нет.")
