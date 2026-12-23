@@ -27,6 +27,7 @@ function go(i){
  pos=i
  stage.innerHTML='<section><div class="window '+(setup?'wizard':'')+'"><div class="layout">'+(setup?wizard(i):app(i))+'</div></div></section>'
  fit()
+ if(!setup&&i===19)renderUpdate()
  if(i===17)networks().then(items=>{if(pos===17)by('nets').innerHTML=items.length?table(['Интерфейс','IPv4 компьютера','Подсеть'],items.map(x=>[x.Name,x.IP,x.Subnet].map(esc))):note('Подходящих сетевых интерфейсов нет.','warn')})
 }
 function fail(e){if(by('message'))by('message').innerHTML=note(esc(e.message||e),'warn')}
@@ -157,18 +158,25 @@ if(document.querySelector('.install input').checked){
 const err=await startApp();if(err){document.querySelector('.install p').textContent=err;return}}
 closeApp()
 }
-let available=''
+let available='',updating=false,statusText='Установка после подтверждения.',checked=false
+function renderUpdate(){
+ if(pos!==19)return
+ by('updateStatus').textContent=statusText
+ by('updateButton').innerHTML=updating?'':available?primary('Скачать и установить','checkUpdate(true)'):btn(checked?'Проверить снова':'Проверить обновления','checkUpdate()','primary')
+}
 function checkUpdate(install=false){
-document.querySelector('#updateButton').innerHTML=''
-document.querySelector('#updateStatus').textContent=install?'Скачивание и проверка SHA-256…':'Проверка GitHub Releases…'
-updateApp(install?available:'')
+ if(updating||pending||install&&!available)return
+ updating=true
+ statusText=install?'Скачивание и проверка SHA-256…':'Проверка GitHub Releases…'
+ renderUpdate()
+ Promise.resolve(updateApp(install?available:'')).catch(e=>answer('',String(e)))
 }
 function answer(v,err){
-if(pos!=19)return
-available=v
-const newer=!err&&v!='__VERSION__'
-document.querySelector('#updateStatus').textContent=err||(newer?'Доступна версия '+v+'. После проверки файла откроется установщик, а CamDesk закроется.':'Установлена последняя версия.')
-document.querySelector('#updateButton').innerHTML=newer?primary('Скачать и установить','checkUpdate(true)'):btn('Проверить снова','checkUpdate()')
+ updating=false
+ checked=true
+ available=!err&&v!=='__VERSION__'?v:''
+ statusText=err||(available?'Доступна версия '+v+'. После проверки файла откроется установщик, а CamDesk закроется.':'Установлена последняя версия. Проверено в '+time())
+ renderUpdate()
 }
 onresize=fit
 if(setup)picture().then(data=>document.body.style.setProperty('--art','url(data:image/png;base64,'+data+')'))

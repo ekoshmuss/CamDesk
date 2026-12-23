@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const version = "0.3.0"
+const version = "0.3.1"
 const repo = "ekoshmuss/CamDesk"
 const asset = "CamDesk-Setup.exe"
 
