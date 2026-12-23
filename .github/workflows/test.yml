@@ -27,9 +27,12 @@ jobs:
           go build -buildvcs=false -ldflags="-H windowsgui -s -w" -o ../CamDesk-Setup.exe .
           if ($LASTEXITCODE) { exit 1 }
       - name: Update a running copy without the wizard
+        timeout-minutes: 4
         run: |
           $app = Join-Path $env:LOCALAPPDATA 'Programs\CamDesk Preview\CamDesk.exe'
-          Start-Process -Wait .\CamDesk-Setup.exe --update
+          # -Wait ждал бы и запущенную программу, поэтому ожидается только установщик.
+          $first = Start-Process -PassThru .\CamDesk-Setup.exe --update
+          if (-not $first.WaitForExit(40000)) { throw 'The first install did not finish' }
           Start-Sleep 5
           $old = Get-Process CamDesk
           $setup = Start-Process -PassThru .\CamDesk-Setup.exe --update
