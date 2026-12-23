@@ -638,11 +638,12 @@ func search() (Result, error) {
 		owners[mac]++
 	}
 	for ip, mac := range macs {
-		if owners[mac] > 1 { // маршрутизатор, отвечающий за чужие адреса
+		// Маршрутизатор отвечает за много чужих адресов. Две записи бывают и у камеры после смены IP.
+		if owners[mac] > 4 {
 			delete(macs, ip)
 		}
 	}
-	hosts := map[string]bool{}
+	hosts, owned := map[string]bool{}, map[string]bool{}
 	for _, dev := range seen {
 		ip := dev.host()
 		hosts[ip] = true
@@ -650,11 +651,12 @@ func search() (Result, error) {
 		if dev.MAC == "" {
 			dev.MAC = macs[ip]
 		}
+		owned[dev.MAC] = true
 		result.Devices = append(result.Devices, dev)
 	}
 	// Камера с выключенным ONVIF не отвечает на поиск, но её производитель виден по MAC.
 	for ip, mac := range macs {
-		if a, e := netip.ParseAddr(ip); e != nil || hosts[ip] || !local(a, nets) {
+		if a, e := netip.ParseAddr(ip); e != nil || hosts[ip] || owned[mac] || !local(a, nets) {
 			continue
 		}
 		if brand := brandOf("", "", mac); brand != "" {
