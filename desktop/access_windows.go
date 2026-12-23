@@ -83,14 +83,9 @@ func listen(n Network, limit time.Duration, seen func(netip.Addr)) error {
 	all := syscall.RawSockaddrInet4{Family: syscall.AF_INET, Addr: [4]byte{224, 0, 0, 1}}
 	sendto := winsock.NewProc("sendto")
 	ask := func() {
-		// Нулевой отправитель нужен камерам без шлюза со строгой проверкой обратного маршрута.
-		for _, from := range []netip.Addr{self, netip.IPv4Unspecified()} {
-			q := igmpQuery(from)
-			// syscall.Sendto в Go для Windows не реализован.
-			if n, _, e := sendto.Call(uintptr(s), uintptr(unsafe.Pointer(&q[0])), uintptr(len(q)), 0, uintptr(unsafe.Pointer(&all)), unsafe.Sizeof(all)); int32(n) < 0 && debug != nil {
-				debug(from, e)
-			}
-		}
+		// syscall.Sendto в Go для Windows не реализован.
+		q := igmpQuery(self)
+		sendto.Call(uintptr(s), uintptr(unsafe.Pointer(&q[0])), uintptr(len(q)), 0, uintptr(unsafe.Pointer(&all)), unsafe.Sizeof(all))
 	}
 	buf := make([]byte, 65535)
 	recv := winsock.NewProc("recv")
@@ -109,8 +104,6 @@ func listen(n Network, limit time.Duration, seen func(netip.Addr)) error {
 	}
 	return nil
 }
-
-var debug func(...any)
 
 type found struct {
 	index int

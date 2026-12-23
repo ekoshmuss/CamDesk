@@ -27,7 +27,10 @@ func TestForeignSubnet(t *testing.T) {
 	if camera == "" {
 		t.Skip("нужен имитатор камеры, см. test.yml")
 	}
+	const hikvision = "10.88.1.64" // этот адрес имитатор сообщает только multicast-ответом SADP
+	sadp := false
 	find := func() (Camera, bool) {
+		var match Camera
 		r, e := search()
 		if e != nil {
 			t.Fatal(e)
@@ -38,20 +41,16 @@ func TestForeignSubnet(t *testing.T) {
 		for _, dev := range r.Devices {
 			t.Logf("%+v", dev)
 			if dev.host() == camera {
-				return dev, true
+				match = dev
+			}
+			if dev.host() == hikvision {
+				sadp = dev.Brand == "Hikvision"
 			}
 		}
-		return Camera{}, false
+		return match, match.URL != ""
 	}
 	if _, ok := find(); ok {
 		t.Fatal("камера видна без служебного процесса, проверка ничего не доказывает")
-	}
-	debug = t.Log
-	nets := networks()
-	for _, n := range nets {
-		if e := listen(n, 3*time.Second, func(ip netip.Addr) { t.Log(n.Name, "слышно", ip) }); e != nil {
-			t.Log(n.Name, e)
-		}
 	}
 	reveal = revealSubnets
 	defer func() { reveal = nil }()
@@ -59,6 +58,9 @@ func TestForeignSubnet(t *testing.T) {
 		dev, ok := find()
 		if !ok || dev.Brand != "Uniview" || dev.Foreign || !dev.Other || dev.Source != "ONVIF" || dev.MAC == "" {
 			t.Fatal(ok, dev)
+		}
+		if !sadp {
+			t.Fatal("ответ SADP не прошёл брандмауэр")
 		}
 	}
 }

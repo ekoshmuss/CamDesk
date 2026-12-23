@@ -5,41 +5,48 @@ import sys
 import threading
 
 IP = sys.argv[1]
+GROUP = "239.255.255.250"
+REPLY = """<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"
+ xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
+<s:Header><a:RelatesTo>{ref}</a:RelatesTo></s:Header><s:Body><d:ProbeMatches><d:ProbeMatch>
+<d:Types>dn:NetworkVideoTransmitter</d:Types>
+<d:Scopes>onvif://www.onvif.org/name/UNV onvif://www.onvif.org/hardware/IPC322</d:Scopes>
+<d:XAddrs>http://{ip}/onvif/device_service</d:XAddrs>
+</d:ProbeMatch></d:ProbeMatches></s:Body></s:Envelope>"""
+SADP = b"""<?xml version="1.0" encoding="UTF-8"?><ProbeMatch><Types>inquiry</Types>
+<DeviceDescription>DS-2CD2032-I</DeviceDescription><HttpPort>80</HttpPort><MAC>44-19-b6-01-02-03</MAC>
+<IPv4Address>10.88.1.64</IPv4Address><Activated>true</Activated></ProbeMatch>"""
 
 
-def member(group, port):
+def member(port):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("", port))
-    s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(group) + socket.inet_aton(IP))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(GROUP) + socket.inet_aton(IP))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
     return s
 
 
+def sadp():
+    s = member(37020)
+    while True:
+        data, _ = s.recvfrom(65535)
+        if b"<Probe>" in data:
+            s.sendto(SADP, (GROUP, 37020))
+
+
 def onvif():
-    s = member("239.255.255.250", 3702)
+    s = member(3702)
     while True:
         data, peer = s.recvfrom(65535)
         ref = re.search(rb"MessageID>([^<]*)", data)[1].decode()
-        reply = (
-            f"<E><Header><RelatesTo>{ref}</RelatesTo></Header><Body><ProbeMatches><ProbeMatch>"
-            f"<Types>dn:NetworkVideoTransmitter</Types><Scopes>onvif://www.onvif.org/name/UNV onvif://www.onvif.org/hardware/IPC322</Scopes>"
-            f"<XAddrs>http://{IP}/onvif/device_service</XAddrs></ProbeMatch></ProbeMatches></Body></E>"
-        )
         try:
-            s.sendto(reply.encode(), peer)
-            print("onvif", peer, flush=True)
-        except OSError as e:  # чужая подсеть, маршрута нет: так ведёт себя и камера
-            print("onvif", peer, e, flush=True)
+            s.sendto(REPLY.format(ref=ref, ip=IP).encode(), peer)
+        except OSError:  # чужая подсеть, маршрута нет: так ведёт себя и камера
+            pass
 
 
-def igmp():
-    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
-    while True:
-        data = s.recv(65535)
-        if data[12:14] == b"\x08\x00" and data[23] == 2 or data[12:14] == b"\x08\x06":
-            print("frame", data[:60].hex(), flush=True)
-
-
-threading.Thread(target=igmp, daemon=True).start()
+threading.Thread(target=sadp, daemon=True).start()
 print("камера", IP, flush=True)
 onvif()
