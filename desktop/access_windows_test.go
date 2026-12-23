@@ -12,6 +12,59 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// Тестовый файл сам становится служебным процессом, как и CamDesk.exe.
+func TestMain(m *testing.M) {
+	if len(os.Args) == 3 && os.Args[1] == "--net" {
+		holdAddresses(os.Args[2])
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// Камера в другой подсети за настоящим коммутатором Hyper-V. Адрес камеры передаётся в CAMDESK_LAN.
+func TestForeignSubnet(t *testing.T) {
+	camera := os.Getenv("CAMDESK_LAN")
+	if camera == "" {
+		t.Skip("нужен имитатор камеры, см. test.yml")
+	}
+	const hikvision = "10.88.1.64" // этот адрес имитатор сообщает только multicast-ответом SADP
+	sadp := false
+	find := func() (Camera, bool) {
+		var match Camera
+		r, e := search()
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, line := range append(r.Diagnostics, r.Warnings...) {
+			t.Log(line)
+		}
+		for _, dev := range r.Devices {
+			t.Logf("%+v", dev)
+			if dev.host() == camera {
+				match = dev
+			}
+			if dev.host() == hikvision {
+				sadp = dev.Brand == "Hikvision"
+			}
+		}
+		return match, match.URL != ""
+	}
+	if _, ok := find(); ok {
+		t.Fatal("камера видна без служебного процесса, проверка ничего не доказывает")
+	}
+	reveal = revealSubnets
+	defer func() { reveal = nil }()
+	for i := 0; i < 2; i++ { // повторный поиск должен дать тот же результат
+		dev, ok := find()
+		if !ok || dev.Brand != "Uniview" || dev.Foreign || !dev.Other || dev.Source != "ONVIF" || dev.MAC == "" {
+			t.Fatal(ok, dev)
+		}
+		if !sadp {
+			t.Fatal("ответ SADP не прошёл брандмауэр")
+		}
+	}
+}
+
 func TestReplaceApp(t *testing.T) {
 	dir := t.TempDir()
 	exe, dest := filepath.Join(dir, "new.exe"), filepath.Join(dir, "app", "CamDesk.exe")
@@ -69,7 +122,7 @@ func TestTemporaryAddress(t *testing.T) {
 	if strings.Contains(string(out), "192.168.231.249") {
 		t.Fatal("address is still listed")
 	}
-	if r, e := search(nil); e != nil || r.Sent == 0 {
+	if r, e := search(); e != nil || r.Sent == 0 {
 		t.Fatal(r, e)
 	}
 }

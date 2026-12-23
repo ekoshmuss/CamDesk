@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -24,9 +25,10 @@ type Network struct {
 	Index            int
 }
 type Camera struct {
-	URL, Name, Hardware, Source, MAC, Kind string
-	Foreign, Inactive                      bool
-	ReportedIP                             string
+	URL, Name, Hardware, Source, MAC, Kind, Brand string
+	// Foreign: подсеть камеры недоступна компьютеру. Other: камера не из его основной подсети.
+	Foreign, Inactive, Other bool
+	ReportedIP               string
 }
 type Result struct {
 	Devices      []Camera
@@ -34,6 +36,8 @@ type Result struct {
 	Sent, Failed int
 	Warnings     []string
 	Diagnostics  []string
+	Joined       []string // чужие подсети, к которым поиск открыл доступ
+	Limited      string   // почему чужие подсети не проверены
 }
 
 const searchTime = 5 * time.Second
@@ -400,10 +404,10 @@ func receiveReport(c *net.UDPConn, until time.Time, id, anyID string, emit func(
 	return
 }
 
-// Адреса узлов сети для прямого опроса. Крупная сеть урезается до /22 вокруг узла.
+// Адреса узлов сети для прямого опроса. Крупная сеть урезается до /24 вокруг узла.
 func hosts(p netip.Prefix, self netip.Addr) []netip.Addr {
-	if p.Bits() < 22 {
-		p = netip.PrefixFrom(p.Addr(), 22)
+	if p.Bits() < 24 {
+		p = netip.PrefixFrom(p.Addr(), 24)
 	}
 	p = p.Masked()
 	var list []netip.Addr
@@ -514,36 +518,15 @@ func probe(n Network, emit func(Camera), warn, diag func(string), inventory func
 				send(c, q.group, data, q.label)
 			}
 		}()
+		// Прямой запрос находит камеры, до которых multicast не доходит, и заполняет таблицу MAC.
+		if p, e := netip.ParsePrefix(n.IP + "/" + strings.Split(n.Subnet, "/")[1]); e == nil && (p.Addr().IsPrivate() || p.Addr().IsLinkLocalUnicast()) {
+			wg.Add(1)
+			go func() { defer wg.Done(); sweep(c, hosts(p, p.Addr()), id) }()
+		}
 		read(c)
 	}
 	wg.Wait()
 	return sent
-}
-
-// Подсети за маршрутизатором, указанные пользователем. Multicast туда не проходит.
-func parseRanges(list []string) ([]netip.Addr, error) {
-	var out []netip.Addr
-	for _, raw := range list {
-		p, e := netip.ParsePrefix(raw)
-		if e != nil || !p.Addr().Is4() || !p.Addr().IsPrivate() || p.Bits() < 22 {
-			return nil, fmt.Errorf("Подсеть %q не подходит. Нужна частная сеть от /22 до /32, например 192.168.5.0/24.", raw)
-		}
-		out = append(out, hosts(p, netip.Addr{})...)
-	}
-	if len(out) > 4096 {
-		return nil, errors.New("Слишком много адресов. За один поиск можно опросить до 4096.")
-	}
-	return out, nil
-}
-func routed(list []netip.Addr, emit func(Camera)) {
-	c, e := net.ListenUDP("udp4", nil)
-	if e != nil {
-		return
-	}
-	defer c.Close()
-	id := "urn:uuid:" + uuid()
-	go sweep(c, list, id)
-	receive(c, time.Now().Add(searchTime), id, "", emit)
 }
 
 func local(ip netip.Addr, nets []Network) bool {
@@ -554,45 +537,28 @@ func local(ip netip.Addr, nets []Network) bool {
 	}
 	return false
 }
-func search(ranges []string) (Result, error) {
-	result := Result{Devices: []Camera{}}
-	extra, e := parseRanges(ranges)
-	if e != nil {
-		return result, e
-	}
-	nets := networks()
-	seen := map[string]Camera{}
-	unconfirmed := wsInventory{}
+
+// Заполняются в Windows. reveal даёт компьютеру адреса в чужих подсетях сегмента и возвращает
+// функцию ожидания, neighbors возвращает известные системе пары IP и MAC.
+var (
+	reveal    func() (func() error, error)
+	neighbors = func() map[string]string { return nil }
+)
+
+// Подсети, добавленные поиском. Нужны, чтобы и при повторном поиске отличать их от основных.
+var joined = map[string]bool{}
+
+func pass(nets []Network, result *Result, unconfirmed wsInventory, emit func(Camera)) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	emit := func(dev Camera) {
-		if dev.URL == "" {
-			if ip, e := netip.ParseAddr(dev.ReportedIP); e == nil {
-				dev.Foreign = !local(ip, nets)
-			}
-			if dev.MAC == "" && dev.ReportedIP == "" {
-				return
-			}
-		} else {
-			u, e := url.Parse(dev.URL)
-			if e != nil {
-				return
-			}
-			ip, e := netip.ParseAddr(u.Hostname())
-			if e != nil {
-				return
-			}
-			dev.Foreign = !local(ip, nets)
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		seen[dev.Source+"|"+dev.MAC+"|"+dev.URL+"|"+dev.ReportedIP] = dev
+	add := func(list *[]string) func(string) {
+		return func(message string) { mu.Lock(); *list = append(*list, message); mu.Unlock() }
 	}
 	for _, nic := range nets {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sent := probe(nic, emit, func(message string) { mu.Lock(); result.Warnings = append(result.Warnings, message); mu.Unlock() }, func(message string) { mu.Lock(); result.Diagnostics = append(result.Diagnostics, message); mu.Unlock() }, func(batch wsInventory) { mu.Lock(); defer mu.Unlock(); unconfirmed.merge(batch) })
+			sent := probe(nic, emit, add(&result.Warnings), add(&result.Diagnostics), func(batch wsInventory) { mu.Lock(); defer mu.Unlock(); unconfirmed.merge(batch) })
 			mu.Lock()
 			defer mu.Unlock()
 			if sent {
@@ -602,24 +568,159 @@ func search(ranges []string) (Result, error) {
 			}
 		}()
 	}
-	if len(extra) > 0 {
-		wg.Add(1)
-		go func() { defer wg.Done(); routed(extra, emit) }()
-	}
 	wg.Wait()
-	for _, dev := range seen {
-		if u, e := url.Parse(dev.URL); e == nil {
-			delete(unconfirmed, u.Hostname())
+}
+func (c Camera) host() string {
+	if u, e := url.Parse(c.URL); e == nil && c.URL != "" {
+		return u.Hostname()
+	}
+	return c.ReportedIP
+}
+
+func search() (Result, error) {
+	result := Result{Devices: []Camera{}}
+	nets := networks()
+	seen := map[string]Camera{}
+	unconfirmed := wsInventory{}
+	var mu sync.Mutex
+	emit := func(dev Camera) {
+		if dev.host() == "" && dev.MAC == "" {
+			return
 		}
-		delete(unconfirmed, dev.ReportedIP)
+		mu.Lock()
+		defer mu.Unlock()
+		seen[dev.Source+"|"+dev.MAC+"|"+dev.URL+"|"+dev.ReportedIP] = dev
+	}
+	var wait func() error
+	if reveal != nil {
+		var e error
+		if wait, e = reveal(); e != nil {
+			result.Warnings = append(result.Warnings, e.Error())
+			result.Limited = e.Error()
+		}
+	}
+	pass(nets, &result, unconfirmed, emit)
+	if wait != nil {
+		if e := wait(); e != nil {
+			result.Warnings = append(result.Warnings, e.Error())
+			result.Limited = e.Error()
+		}
+		known := map[string]bool{}
+		for _, n := range nets {
+			known[n.IP] = true
+		}
+		var extra []Network
+		for _, n := range networks() {
+			if !known[n.IP] {
+				extra = append(extra, n)
+				joined[n.IP] = true
+				result.Diagnostics = append(result.Diagnostics, "Найдена подсеть "+n.Subnet+" · временный адрес компьютера "+n.IP)
+			}
+		}
+		if len(extra) > 0 {
+			sent := result.Sent
+			pass(extra, &result, unconfirmed, emit)
+			result.Sent = sent
+			nets = append(nets, extra...)
+		}
+	}
+	var base []Network
+	for _, n := range nets {
+		if joined[n.IP] {
+			result.Joined = append(result.Joined, n.Subnet)
+		} else {
+			base = append(base, n)
+		}
+	}
+	macs := neighbors()
+	owners := map[string]int{}
+	for _, mac := range macs {
+		owners[mac]++
+	}
+	for ip, mac := range macs {
+		// Маршрутизатор отвечает за много чужих адресов. Две записи бывают и у камеры после смены IP.
+		if owners[mac] > 4 {
+			delete(macs, ip)
+		}
+	}
+	hosts, owned := map[string]bool{}, map[string]bool{}
+	for _, dev := range seen {
+		ip := dev.host()
+		hosts[ip] = true
+		delete(unconfirmed, ip)
+		if dev.MAC == "" {
+			dev.MAC = macs[ip]
+		}
+		owned[dev.MAC] = true
 		result.Devices = append(result.Devices, dev)
 	}
+	// Камера с выключенным ONVIF не отвечает на поиск, но её производитель виден по MAC.
+	for ip, mac := range macs {
+		if a, e := netip.ParseAddr(ip); e != nil || hosts[ip] || owned[mac] || !local(a, nets) {
+			continue
+		}
+		if brand := brandOf("", "", mac); brand != "" {
+			if dev, ok := vendorCamera(ip, 80, mac); ok {
+				dev.Source = "MAC"
+				result.Devices = append(result.Devices, dev)
+				delete(unconfirmed, ip)
+			}
+		}
+	}
+	for i := range result.Devices {
+		dev := &result.Devices[i]
+		if ip, e := netip.ParseAddr(dev.host()); e == nil {
+			dev.Foreign, dev.Other = !local(ip, nets), !local(ip, base)
+		}
+	}
+	describe(result.Devices)
 	result.Unconfirmed = unconfirmed.rows()
 	sort.Slice(result.Devices, func(i, j int) bool {
 		a, b := result.Devices[i], result.Devices[j]
 		return a.URL+a.Source+a.MAC < b.URL+b.Source+b.MAC
 	})
 	return result, nil
+}
+
+// Определяет бренд. Если по ответу и MAC он неизвестен, спрашивает камеру без логина и пароля:
+// часть моделей сообщает производителя открыто.
+func describe(list []Camera) {
+	var wg sync.WaitGroup
+	for i := range list {
+		dev := &list[i]
+		if dev.Source == "SADP" || dev.Source == "DHIP" {
+			dev.Brand = dev.Name // протокол самого производителя
+			if b := brandOf(dev.Name, dev.Hardware, ""); b != "" {
+				dev.Brand = b
+			}
+			continue
+		}
+		dev.Brand = brandOf(dev.Name, dev.Hardware, dev.MAC)
+		if dev.Brand != "" || dev.Foreign || dev.Source != "ONVIF" || dev.URL == "" {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, e := Request{URL: dev.URL}.post("GetDeviceInformation", "", "")
+			if e != nil {
+				return
+			}
+			defer r.Body.Close()
+			var root Node
+			if xml.NewDecoder(io.LimitReader(r.Body, 512000)).Decode(&root) != nil {
+				return
+			}
+			n := root.get("Body", "GetDeviceInformationResponse")
+			if maker := n.val("Manufacturer"); len(maker) <= 160 {
+				dev.Brand = maker
+			}
+			if model := n.val("Model"); model != "" && len(model) <= 160 {
+				dev.Hardware = model
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // Log only aggregate counts, without addresses, identifiers or packet contents.

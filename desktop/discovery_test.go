@@ -35,16 +35,7 @@ func TestVendorReplies(t *testing.T) {
 	}
 }
 func TestRanges(t *testing.T) {
-	list, e := parseRanges([]string{"192.168.5.0/24", "10.0.7.9/32"})
-	if e != nil || len(list) != 255 {
-		t.Fatal(len(list), e)
-	}
-	for _, s := range []string{"8.8.8.0/24", "10.0.0.0/8", "abc"} {
-		if _, e := parseRanges([]string{s}); e == nil {
-			t.Fatal(s)
-		}
-	}
-	if n := len(hosts(netip.MustParsePrefix("10.1.2.3/16"), netip.MustParseAddr("10.1.2.3"))); n != 1021 {
+	if n := len(hosts(netip.MustParsePrefix("10.1.2.3/16"), netip.MustParseAddr("10.1.2.3"))); n != 253 {
 		t.Fatal(n)
 	}
 	nets := []Network{{Subnet: "192.168.0.0/24"}}

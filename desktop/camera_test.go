@@ -233,12 +233,4 @@ func TestValidation(t *testing.T) {
 	if a, e := addresses("http://10.0.0.2"); e != nil || len(a) != 1 {
 		t.Fatal(a, e)
 	}
-	for _, s := range []string{"8.8.8.8/24", "192.168.1.255/24", "10.0.0.1/8", "x"} {
-		if _, _, e := parseAccess("3", []string{s}); e == nil {
-			t.Fatal(s)
-		}
-	}
-	if n, a, e := parseAccess("3", []string{"192.168.1.249/24"}); e != nil || n != 3 || len(a) != 1 {
-		t.Fatal(n, a, e)
-	}
 }

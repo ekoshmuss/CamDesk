@@ -94,14 +94,14 @@ func replaceApp(exe, dest string, limit time.Duration) (e error) {
 func main() {
 	runtime.LockOSThread()
 	if len(os.Args) == 2 && os.Args[1] == "--local-discovery" {
-		r, err := search(nil)
+		r, err := search()
 		if err != nil || json.NewEncoder(os.Stdout).Encode(r) != nil {
 			os.Exit(1)
 		}
 		return
 	}
-	if len(os.Args) == 4 && os.Args[1] == "--net" {
-		holdAddresses(os.Args[2], os.Args[3])
+	if len(os.Args) == 3 && os.Args[1] == "--net" {
+		holdAddresses(os.Args[2])
 		return
 	}
 	root, e := os.UserCacheDir()
@@ -159,6 +159,7 @@ func main() {
 			return ""
 		})
 	} else {
+		reveal = revealSubnets
 		w.Bind("networks", networks)
 		w.Bind("normalize", addresses)
 		w.Bind("cameraTask", func(q Request) {
@@ -168,9 +169,7 @@ func main() {
 				if q.Op == "pythonDiscovery" {
 					data, err = pythonSearch()
 				} else if q.Op == "discover" {
-					data, err = search(q.Ranges)
-				} else if q.Op == "access" {
-					data, err = openAccess(q.Token, q.Ranges)
+					data, err = search()
 				} else {
 					data, err = q.run()
 				}
