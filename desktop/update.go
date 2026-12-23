@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -15,11 +16,11 @@ import (
 	"time"
 )
 
-const version = "0.3.1"
+const version = "0.3.2"
 const repo = "ekoshmuss/CamDesk"
 const asset = "CamDesk-Setup.exe"
 
-var httpClient = &http.Client{Timeout: 90 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+var httpClient = &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 	if len(via) > 5 || r.URL.Scheme != "https" || !(r.URL.Host == "github.com" || r.URL.Host == "release-assets.githubusercontent.com" || r.URL.Host == "objects.githubusercontent.com") {
 		return errors.New("Неизвестный источник файла")
 	}
@@ -54,7 +55,16 @@ func newer(tag string) bool {
 	return false
 }
 func checkRelease() (Update, error) {
-	r, e := httpClient.Get("https://api.github.com/repos/" + repo + "/releases/latest")
+	return releaseContext(context.Background())
+}
+func releaseContext(parent context.Context) (Update, error) {
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	defer cancel()
+	req, e := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/repos/"+repo+"/releases/latest", nil)
+	if e != nil {
+		return Update{}, e
+	}
+	r, e := httpClient.Do(req)
 	if e != nil {
 		return Update{}, e
 	}
@@ -81,29 +91,97 @@ func checkRelease() (Update, error) {
 	return Update{}, errors.New("В релизе нет установщика с контрольной суммой SHA-256.")
 }
 func download(u Update) (string, error) {
-	r, e := httpClient.Get(u.URL)
+	return fetchInstaller(context.Background(), u, func(string) {})
+}
+
+type counter struct {
+	timer    *time.Timer
+	n, total int64
+	last     int64
+	report   func(string)
+}
+
+func (c *counter) Write(b []byte) (int, error) {
+	if c.timer != nil {
+		c.timer.Reset(40 * time.Second)
+	}
+	c.n += int64(len(b))
+	percent := 100 * c.n / c.total
+	if percent != c.last {
+		c.last = percent
+		c.report(fmt.Sprintf("Скачано %d %% · %.1f из %.1f МБ", percent, float64(c.n)/1048576, float64(c.total)/1048576))
+	}
+	return len(b), nil
+}
+func fetchInstaller(parent context.Context, u Update, report func(string)) (string, error) {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	const idle = 40 * time.Second
+	watchdog := time.AfterFunc(idle, func() { cancel(context.DeadlineExceeded) })
+	defer watchdog.Stop()
+	req, e := http.NewRequestWithContext(ctx, "GET", u.URL, nil)
 	if e != nil {
 		return "", e
 	}
+	report("Подключение к серверу загрузки GitHub…")
+	r, e := httpClient.Do(req)
+	if e != nil {
+		if context.Cause(ctx) != nil {
+			return "", context.Cause(ctx)
+		}
+		return "", fmt.Errorf("Не удалось подключиться к серверу загрузки: %w", e)
+	}
 	defer r.Body.Close()
 	if r.StatusCode != 200 {
-		return "", errors.New("Не удалось скачать установщик.")
+		return "", fmt.Errorf("Загрузка прервана. GitHub HTTP %d", r.StatusCode)
 	}
 	dir, e := os.MkdirTemp("", "CamDesk-")
 	if e != nil {
 		return "", e
 	}
+	keep := false
+	defer func() {
+		if !keep {
+			os.RemoveAll(dir)
+		}
+	}()
 	path := filepath.Join(dir, asset)
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	f, e := os.OpenFile(path+".part", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
 	if e != nil {
 		return "", e
 	}
-	h := sha256.New()
-	n, e := io.Copy(io.MultiWriter(f, h), io.LimitReader(r.Body, u.Size+1))
-	closeErr := f.Close()
-	if e != nil || closeErr != nil || n != u.Size || fmt.Sprintf("sha256:%x", h.Sum(nil)) != u.Digest {
-		os.Remove(path)
+	n, e := io.Copy(io.MultiWriter(f, &counter{timer: watchdog, total: u.Size, last: -1, report: report}), io.LimitReader(r.Body, u.Size+1))
+	watchdog.Stop()
+	ce := f.Close()
+	if context.Cause(ctx) != nil {
+		return "", context.Cause(ctx)
+	}
+	if e != nil {
+		return "", fmt.Errorf("Загрузка прервана: %w", e)
+	}
+	if ce != nil {
+		return "", ce
+	}
+	if n != u.Size {
+		return "", fmt.Errorf("Размер файла не совпал. Получено %d из %d байт.", n, u.Size)
+	}
+	if e = ctx.Err(); e != nil {
+		return "", e
+	}
+	report("Проверка SHA-256 загруженного файла…")
+	data, e := os.ReadFile(path + ".part")
+	if e != nil {
+		return "", e
+	}
+	if fmt.Sprintf("sha256:%x", sha256.Sum256(data)) != u.Digest {
 		return "", errors.New("Контрольная сумма не совпала. Обновление отменено.")
 	}
+	if e = ctx.Err(); e != nil {
+		return "", e
+	}
+	if e = os.Rename(path+".part", path); e != nil {
+		return "", e
+	}
+	keep = true
 	return path, nil
 }

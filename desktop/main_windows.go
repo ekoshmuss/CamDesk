@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	web "github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -88,12 +91,14 @@ func main() {
 	setup := !strings.EqualFold(exe, dest)
 	title := "CamDesk  " + version + "   •   ONVIF"
 	width, height := 1240, 790
+	profile := "WebView"
 	if setup {
+		profile = "InstallerWebView"
 		title = "Установка " + title
 		width = 1110
 		height = 710
 	}
-	w := web.NewWithOptions(web.WebViewOptions{AutoFocus: true, DataPath: filepath.Join(root, "CamDeskPreview", "WebView"), WindowOptions: web.WindowOptions{Title: title, Width: uint(width), Height: uint(height), Center: true}})
+	w := web.NewWithOptions(web.WebViewOptions{AutoFocus: true, DataPath: filepath.Join(root, "CamDeskPreview", profile), WindowOptions: web.WindowOptions{Title: title, Width: uint(width), Height: uint(height), Center: true}})
 	if w == nil {
 		msg("Установите Microsoft Edge WebView2 Runtime и повторите запуск.")
 		return
@@ -140,29 +145,70 @@ func main() {
 				w.Dispatch(func() { w.Eval("completeTask(..." + string(output) + ")") })
 			}()
 		})
+		var mu sync.Mutex
+		var stop context.CancelFunc
+		w.Bind("cancelDownload", func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if stop != nil {
+				stop()
+			}
+		})
 		w.Bind("updateApp", func(want string) {
+			mu.Lock()
+			defer mu.Unlock()
+			if stop != nil {
+				return
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			stop = cancel
 			go func() {
-				u, e := checkRelease()
+				defer cancel()
+				report := func(text string) { w.Dispatch(func() { w.Eval(fmt.Sprintf("updateProgress(%q)", text)) }) }
+				u, e := releaseContext(ctx)
 				if e == nil && want != "" {
 					if want != u.Version || u.URL == "" {
 						e = fmt.Errorf("Обновите сведения о релизе.")
 					} else {
-						var file string
-						file, e = download(u)
+						var path string
+						path, e = fetchInstaller(ctx, u, report)
 						if e == nil {
-							e = exec.Command(file).Start()
-							if e == nil {
-								w.Dispatch(w.Terminate)
-								return
+							mu.Lock()
+							if ctx.Err() != nil {
+								e = ctx.Err()
+							} else {
+								stop = nil
+							}
+							mu.Unlock()
+							if e != nil {
+								os.Remove(path)
+							} else {
+								report("SHA-256 совпадает. Запуск установщика Windows…")
+								cmd := exec.Command(path)
+								if e = cmd.Start(); e == nil {
+									w.Dispatch(w.Terminate)
+									return
+								}
+								e = fmt.Errorf("Windows не запустила установщик. Файл: %s. %w", path, e)
 							}
 						}
 					}
 				}
 				info := ""
-				if e != nil {
+				switch {
+				case errors.Is(e, context.DeadlineExceeded):
+					info = "Сервер не ответил вовремя. Проверьте доступ к GitHub и повторите попытку."
+				case ctx.Err() != nil:
+					info = "Загрузка отменена."
+				case e != nil:
 					info = e.Error()
 				}
-				w.Dispatch(func() { w.Eval(fmt.Sprintf("answer(%q,%q)", u.Version, info)) })
+				w.Dispatch(func() {
+					mu.Lock()
+					stop = nil
+					mu.Unlock()
+					w.Eval(fmt.Sprintf("answer(%q,%q)", u.Version, info))
+				})
 			}()
 		})
 	}

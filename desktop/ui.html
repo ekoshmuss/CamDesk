@@ -23,7 +23,7 @@ const time=()=>new Date().toLocaleTimeString('ru-RU')
 const record=s=>log.unshift([time(),esc(s)])
 function fit(){stage.style.zoom=Math.min(innerWidth/(setup?1090:1220),innerHeight/(setup?650:686))}
 function go(i){
- if(pending)return
+ if(pending||updating&&available&&i!==19)return
  pos=i
  stage.innerHTML='<section><div class="window '+(setup?'wizard':'')+'"><div class="layout">'+(setup?wizard(i):app(i))+'</div></div></section>'
  fit()
@@ -56,7 +56,7 @@ function merge(list){
  return [...byIP.values()]
 }
 async function scan(){
- if(pending)return
+ if(pending||updating)return
  filter='';last='Идёт поиск ONVIF на всех подключённых интерфейсах…'
  cams=cams.filter(x=>x.manual)
  go(4)
@@ -158,24 +158,45 @@ if(document.querySelector('.install input').checked){
 const err=await startApp();if(err){document.querySelector('.install p').textContent=err;return}}
 closeApp()
 }
-let available='',updating=false,statusText='Установка после подтверждения.',checked=false
+let lastProgress=0,cancelling=false,launching=false,updatingSince=0,clockTimer,available='',updating=false,statusText='Установка после подтверждения.',checked=false
 function renderUpdate(){
  if(pos!==19)return
- by('updateStatus').textContent=statusText
- by('updateButton').innerHTML=updating?'':available?primary('Скачать и установить','checkUpdate(true)'):btn(checked?'Проверить снова':'Проверить обновления','checkUpdate()','primary')
+ by('updateStatus').textContent=statusText+(updating?' · '+Math.floor((Date.now()-updatingSince)/1000)+' с':'')
+ by('updateButton').innerHTML=updating?(cancelling||launching?'':btn('Отменить','cancelTransfer()')):available?primary('Скачать и установить','checkUpdate(true)'):btn(checked?'Проверить снова':'Проверить обновления','checkUpdate()','primary')
+}
+function cancelTransfer(){
+ cancelling=true
+ statusText='Отмена…'
+ renderUpdate()
+ cancelDownload().catch(e=>answer('',String(e)))
+}
+function updateProgress(text){
+ if(!updating)return
+ lastProgress=Date.now()
+ launching=text.startsWith('SHA-256 совпадает')
+ if(!cancelling||launching)statusText=text
+ renderUpdate()
 }
 function checkUpdate(install=false){
  if(updating||pending||install&&!available)return
  updating=true
- statusText=install?'Скачивание и проверка SHA-256…':'Проверка GitHub Releases…'
+ cancelling=false
+ launching=false
+ lastProgress=updatingSince=Date.now()
+ clockTimer=setInterval(()=>{
+ if(Date.now()-lastProgress>55000)statusText='Операция задерживается. Закройте приложение и скачайте установщик вручную со страницы GitHub Releases.'
+ renderUpdate()
+ },1000)
+ statusText=install?'Проверка версии перед скачиванием…':'Проверка GitHub Releases…'
  renderUpdate()
  Promise.resolve(updateApp(install?available:'')).catch(e=>answer('',String(e)))
 }
 function answer(v,err){
+ clearInterval(clockTimer)
  updating=false
  checked=true
  available=!err&&v!=='__VERSION__'?v:''
- statusText=err||(available?'Доступна версия '+v+'. После проверки файла откроется установщик, а CamDesk закроется.':'Установлена последняя версия. Проверено в '+time())
+ statusText=err||(available?'Доступна версия '+v+'. После проверки файла откроется установщик, а CamDesk закроется. Список камер не сохраняется.':'Установлена последняя версия. Проверено в '+time())
  renderUpdate()
 }
 onresize=fit
