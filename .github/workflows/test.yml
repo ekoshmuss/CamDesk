@@ -47,3 +47,35 @@ jobs:
           if ($new.Path -ne $app -or $new.Id -eq $old.Id) { throw 'The new copy is not running' }
           if ((Get-FileHash $app).Hash -ne (Get-FileHash .\CamDesk-Setup.exe).Hash) { throw 'The file was not replaced' }
           $new | Stop-Process
+  subnet:
+    # Linux в WSL подключён к Windows через виртуальный коммутатор и играет роль камеры
+    # с адресом из чужой подсети.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.5'
+          cache-dependency-path: desktop/go.sum
+      - name: Install Linux
+        run: |
+          wsl --install Ubuntu-24.04 --no-launch --web-download
+          wsl -d Ubuntu-24.04 -u root -- bash -c 'uname -r; ip -br addr; python3 --version'
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Find a camera from another subnet
+        working-directory: desktop
+        run: |
+          go test -c -o discovery.test.exe .
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item testdata/camera_sim.py C:\camera_sim.py
+          $sim = Start-Process -PassThru -NoNewWindow wsl '-d Ubuntu-24.04 -u root -- bash -c "ip addr flush dev eth0; ip addr add 10.77.5.64/24 dev eth0; ip route add 224.0.0.0/4 dev eth0; exec python3 /mnt/c/camera_sim.py 10.77.5.64"'
+          Start-Sleep 5
+          $env:CAMDESK_LAN = '10.77.5.64'
+          .\discovery.test.exe '-test.v' '-test.run' TestForeignSubnet
+          $code = $LASTEXITCODE
+          ipconfig | Select-String 'IPv4'
+          $sim | Stop-Process -ErrorAction SilentlyContinue
+          exit $code

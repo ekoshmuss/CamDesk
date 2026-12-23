@@ -27,7 +27,7 @@ import (
 
 type Request struct {
 	Op, URL, User, Password, New, NewUser, Address, Token, Old string
-	URLs, Ranges                                               []string
+	URLs                                                       []string
 	Prefix                                                     int
 	Plain, DropOld                                             bool
 	skew                                                       time.Duration
