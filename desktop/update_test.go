@@ -20,7 +20,7 @@ func (m mock) RoundTrip(r *http.Request) (*http.Response, error) { return m(r) }
 func TestUpdate(t *testing.T) {
 	old := httpClient
 	defer func() { httpClient = old }()
-	for s, yes := range map[string]bool{"v0.1.9": false, "v0.3.0": false, "v0.4.0": false, "v0.4.1": true, "v0.10.0": true, "v2.0.0-beta": false, "v0.3": false} {
+	for s, yes := range map[string]bool{"v0.1.9": false, "v0.3.0": false, "v0.4.1": false, "v0.4.2": true, "v0.10.0": true, "v2.0.0-beta": false, "v0.3": false} {
 		if newer(s) != yes {
 			t.Fatal(s)
 		}
@@ -30,12 +30,12 @@ func TestUpdate(t *testing.T) {
 	httpClient = &http.Client{Transport: mock(func(r *http.Request) (*http.Response, error) {
 		text := payload
 		if r.URL.Host == "api.github.com" {
-			text = fmt.Sprintf(`{"tag_name":"v0.4.1","author":{"id":%d},"assets":[{"name":"CamDesk-Setup.exe","browser_download_url":"https://github.com/ekoshmuss/CamDesk/releases/download/v0.4.1/CamDesk-Setup.exe","size":4,"digest":"sha256:%x"}]}`, author, sha256.Sum256([]byte("file")))
+			text = fmt.Sprintf(`{"tag_name":"v0.4.2","author":{"id":%d},"assets":[{"name":"CamDesk-Setup.exe","browser_download_url":"https://github.com/ekoshmuss/CamDesk/releases/download/v0.4.2/CamDesk-Setup.exe","size":4,"digest":"sha256:%x"}]}`, author, sha256.Sum256([]byte("file")))
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(text))}, nil
 	})}
 	u, e := checkRelease()
-	if e != nil || u.Version != "0.4.1" {
+	if e != nil || u.Version != "0.4.2" {
 		t.Fatal(e, u)
 	}
 	path, e := download(u)

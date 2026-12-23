@@ -93,6 +93,13 @@ func replaceApp(exe, dest string, limit time.Duration) (e error) {
 }
 func main() {
 	runtime.LockOSThread()
+	if len(os.Args) == 2 && os.Args[1] == "--local-discovery" {
+		r, err := collect(nil, false)
+		if err != nil || json.NewEncoder(os.Stdout).Encode(r) != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 4 && os.Args[1] == "--net" {
 		holdAddresses(os.Args[2], os.Args[3])
 		return
@@ -158,7 +165,9 @@ func main() {
 			go func() {
 				var data any
 				var err error
-				if q.Op == "discover" {
+				if q.Op == "pythonDiscovery" {
+					data, err = pythonSearch()
+				} else if q.Op == "discover" {
 					data, err = search(q.Ranges)
 				} else if q.Op == "access" {
 					data, err = openAccess(q.Token, q.Ranges)

@@ -50,3 +50,30 @@ func TestRanges(t *testing.T) {
 		t.Fatal("local")
 	}
 }
+
+func TestMACOnly(t *testing.T) {
+	for _, ip := range []string{"", "0.0.0.0", "255.255.255.255"} {
+		hik := parseSADP([]byte("<ProbeMatch><MAC>AA-BB-CC-DD-EE-01</MAC><IPv4Address>" + ip + "</IPv4Address></ProbeMatch>"))
+		if len(hik) != 1 || hik[0].MAC != "aa:bb:cc:dd:ee:01" || hik[0].URL != "" {
+			t.Fatal(hik)
+		}
+	}
+	for _, mac := range []string{"", "00:00:00:00:00:00", "ff-ff-ff-ff-ff-ff", "garbage"} {
+		if got := parseSADP([]byte("<ProbeMatch><MAC>" + mac + "</MAC></ProbeMatch>")); len(got) != 0 {
+			t.Fatal(got)
+		}
+	}
+	dh := parseDahua(dahuaPacket(`{"method":"client.notifyDevInfo","params":{"deviceInfo":{"MacAddress":"aa:bb:cc:dd:ee:02","DeviceClass":"NVR"}}}`))
+	if len(dh) != 1 || dh[0].MAC != "aa:bb:cc:dd:ee:02" || dh[0].Kind != "Регистратор" || dh[0].URL != "" {
+		t.Fatal(dh)
+	}
+}
+func TestRecorder(t *testing.T) {
+	data := []byte(`<Envelope><Header><RelatesTo>request</RelatesTo></Header><Body><ProbeMatches><ProbeMatch><Types>tdn:NetworkVideoStorage</Types><XAddrs>http://10.0.1.3/onvif/device_service</XAddrs></ProbeMatch></ProbeMatches></Body></Envelope>`)
+	if found := parseReply(data, "request", "10.0.1.3"); len(found) != 1 || found[0].Kind != "Регистратор" {
+		t.Fatal(found)
+	}
+	if len(parseReply(data, "req", "10.0.1.3")) != 0 {
+		t.Fatal("partial ID")
+	}
+}
