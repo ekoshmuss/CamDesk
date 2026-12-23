@@ -18,7 +18,7 @@ return '<div class="art"></div><div class="install">'+row(['Начало','Па�
 const setup=__SETUP__, stage=document.getElementById('stage')
 const by=id=>document.getElementById(id)
 const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')
-let pos=4,cams=[],log=[],active,auth,adapter,pending,last='',filter='',ranges=[],opened='',wanted=''
+let pos=4,unconfirmed=[],cams=[],log=[],active,auth,adapter,pending,last='',filter='',ranges=[],opened='',wanted=''
 const time=()=>new Date().toLocaleTimeString('ru-RU')
 const record=s=>log.unshift([time(),esc(s)])
 function fit(){stage.style.zoom=Math.min(innerWidth/(setup?1090:1220),innerHeight/(setup?650:686))}
@@ -90,6 +90,7 @@ function searchRanges(){ranges=by('ranges').value.trim().split(/[\s,]+/).filter(
 async function scan(python=false,extra=[]){
  if(pending||updating)return
  filter='';last=python?'Идёт поиск через Python…':'Идёт поиск камер и регистраторов…'
+ unconfirmed=[]
  cams=cams.filter(x=>x.manual)
  go(4)
  try{
@@ -100,18 +101,33 @@ async function scan(python=false,extra=[]){
  }
  if(!r)r=await request({Op:'discover',Ranges:extra})
  const found=merge(r.Devices)
+ unconfirmed=r.Unconfirmed||[]
  cams=found.concat(cams.filter(m=>!found.some(x=>x.urls.includes(m.URL))))
  last=(r.Sent||found.length)?'Найдено устройств: '+found.length+'　 ·　 IPv4-интерфейсов: '+r.Sent+'　 ·　 '+time()+(found.some(d=>d.Foreign)?'　 ·　 Из других подсетей: '+found.filter(d=>d.Foreign).length:''):'Запрос не отправлен. Проверьте сетевые подключения.'
  if(python)last+=fallback?' · Python недоступен, выполнен встроенный поиск':' · Python'
  for(const line of r.Diagnostics||[])record(line)
  for(const warning of r.Warnings||[])record(warning)
- if(!found.length&&r.Diagnostics?.some(x=>x.includes('разбор UDP')))last+=' · Пакеты получены. См. «разбор UDP» в журнале.'
+ if(unconfirmed.length){
+  last+=' · Без подтверждения ONVIF: '+unconfirmed.length
+  const counts=new Map()
+  for(const d of unconfirmed){
+   const label=(d.Types||[]).join(', ')||'Тип не указан'
+   counts.set(label,(counts.get(label)||0)+1)
+  }
+  record('WS-Discovery · источники по типам: '+[...counts].map(([k,v])=>k+' × '+v).join(' · '))
+ }
+ if(!unconfirmed.length&&!found.length&&r.Diagnostics?.some(x=>x.includes('разбор UDP')))last+=' · Пакеты получены. См. «разбор UDP» в журнале.'
  if(r.Warnings?.length)last+=" · Подробности ошибок в журнале"
  if(r.Failed)last+='　 ·　 Ошибок отправки: '+r.Failed
  }catch(e){last=e.message}
  record(last);go(4)
 }
 function openCamera(j){active=cams[j];auth=null;adapter=null;go(9)}
+function renderUnconfirmed(){
+ if(!unconfirmed.length)return ''
+ const rows=unconfirmed.map(d=>[esc(d.IP),esc((d.Types||[]).join(', ')||'Не указан'),esc(d.Packets)])
+ return '<div style="margin-top:22px"><h2>WS-Discovery · без подтверждения ONVIF</h2><p>Сверьте адреса с SADP или ConfigTool. Здесь могут быть компьютеры и принтеры. Если IP совпадает с камерой, используйте «Добавить по IP» и укажите её порт ONVIF.</p>'+table(['IP отправителя','Заявленный тип','Пакетов'],rows)+'</div>'
+}
 function renderList(){
  const rows=[],actions=[]
  cams.forEach((d,j)=>{
@@ -120,6 +136,7 @@ function renderList(){
  rows.push([...cells.map(esc),(d.Kind?pill(esc(d.Kind))+' ':'')+pill(d.manual?'Вручную':d.sources.map(x=>({SADP:'Hikvision',DHIP:'Dahua','ONVIF?':'ONVIF · только просмотр'})[x]||esc(x)).join(' + '),d.manual?'neutral':'ok')+(d.Foreign?' '+pill('Другая подсеть','warn'):'')+(d.Inactive?' '+pill('Не активирована','warn'):'')+(d.twin?' '+pill('Одинаковый IP','warn'):''),'<span class="chev">›</span>'])
  actions.push('openCamera('+j+')')
  })
+ if(!rows.length&&!filter&&unconfirmed.length)return ''
  return rows.length?table(['Производитель / имя','Модель','Адрес','MAC','Источник',''],rows,actions):panel('<div class="empty">'+icon('cam')+'<h2>'+(filter?'Нет совпадений':last?'Нет устройств в списке':'Устройств пока нет')+'</h2><p>'+(filter?'Измените строку поиска.':last?'Откройте журнал и проверьте строки «разбор UDP». Если пакетов нет, проверьте доступ CamDesk к частной сети Windows.':'Нажмите «Поиск камер». Выбирать подсеть не нужно.')+'</p></div>')
 }
 async function add(){
@@ -174,7 +191,7 @@ function app(i){
  let c='',back=btn('← Все камеры',4,'link')
  switch(i){
  case 4:
- c=split(heading('Устройства')+row(btn('Добавить по IP',7)+btn('Через Python','scan(true)')+primary('Поиск камер','scan()','search')))+'<p>Камеры и регистраторы　 /　 ONVIF, Hikvision, Dahua</p>'+(last?note(esc(last)):'')+(last&&!cams.length&&!last.startsWith('Идёт поиск')?btn('Журнал поиска',18,'link'):'')+(cams.length?'<input id="query" style="width:100%" value="'+esc(filter)+'" placeholder="Имя, модель, IP или MAC" oninput="filter=this.value;by(\'devices\').innerHTML=renderList()">':'')+'<div id="devices">'+(last.startsWith('Идёт поиск')?'<div class="track"><div style="width:100%"></div></div>':renderList())+'</div>';break
+ c=split(heading('Устройства')+row(btn('Добавить по IP',7)+btn('Через Python','scan(true)')+primary('Поиск камер','scan()','search')))+'<p>Камеры и регистраторы　 /　 ONVIF, Hikvision, Dahua</p>'+(last?note(esc(last)):'')+(last&&!cams.length&&!last.startsWith('Идёт поиск')?btn('Журнал поиска',18,'link'):'')+(cams.length?'<input id="query" style="width:100%" value="'+esc(filter)+'" placeholder="Имя, модель, IP или MAC" oninput="filter=this.value;by(\'devices\').innerHTML=renderList()">':'')+'<div id="devices">'+(last.startsWith('Идёт поиск')?'<div class="track"><div style="width:100%"></div></div>':renderList())+'</div>'+renderUnconfirmed();break
  case 7:c=back+heading('Добавить по IP')+panel('<label>Частные IPv4 или URL службы ONVIF, по одному в строке<textarea rows="5" id="urls"></textarea></label><input type="file" accept=".txt" onchange="if(this.files.length)this.files[0].text().then(t=>by(\'urls\').value=t)">'+note('Для другой подсети нужен маршрут до камеры или временный адрес из раздела «Подсети». Если протокол не указан, при входе проверяются HTTPS и HTTP.')+foot(btn('Отмена',4),primary('Добавить','add()')));break
  case 9:if(!active.URL){c=back+heading(active.ReportedIP?'Устройство без адреса управления':'Устройство без IP')+panel(details([['Имя',esc(active.Name)],['Модель',esc(active.Hardware)],['IPv4',esc(active.ReportedIP||'—')],['MAC',esc(active.MAC||'—')],['Протокол',esc(active.sources.join(', '))]])+note(active.ReportedIP?'Адрес устройства получен, но подходящий адрес службы ONVIF не подтверждён. Проверьте настройки камеры.':'Устройство сообщило MAC без доступного IPv4. Назначьте адрес через DHCP или утилиту производителя и повторите поиск. Вход по ONVIF требует IP.'));break}
  c=back+heading('Подключение к камере')+panel('<label>Адрес ONVIF<select id="address">'+active.urls.map(u=>'<option '+(u===active.URL?'selected':'')+'>'+esc(u)+'</option>').join('')+'</select></label><br>'+grid('<label>Пользователь ONVIF<input id="user" autocomplete="off"></label><label>Пароль<input id="password" type="password" autocomplete="off"></label>')+(active.Inactive?note('Камера ещё не активирована. Сначала задайте ей первый пароль через её веб-страницу или утилиту Hikvision SADP.','warn'):'')+(active.twin?note('Этот IP занимают несколько камер. Оставьте включённой одну, измените её адрес и переходите к следующей.','warn'):'')+(active.Foreign?note('Камера в другой подсети. Для входа и настройки компьютеру нужен временный адрес в её сети.<br>'+btn('Открыть доступ','foreignAccess()','link'),'warn'):'')+note('Введите текущие логин и пароль пользователя ONVIF. Сверьте адрес устройства до входа.')+foot(btn('Отмена',4),primary('Получить сведения','login()')));break

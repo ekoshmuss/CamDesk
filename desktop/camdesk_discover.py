@@ -35,6 +35,9 @@ def main():
             fields = [item["Source"], item.get("Kind"), item["Name"], item["Hardware"],
                       urlsplit(item["URL"]).hostname or item.get("ReportedIP") or "Без IP", item["MAC"]]
             print(" | ".join("".join(c for c in str(s) if c.isprintable()) for s in fields if s))
+        for item in report.get("Unconfirmed") or []:
+            print("WS-Discovery (ONVIF не подтверждён)", item["IP"],
+                  ", ".join(item["Types"] or []) or "Тип не указан", item["Packets"], sep=" | ")
         if not report["Devices"]:
             print("Ответов от камер и регистраторов нет.")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

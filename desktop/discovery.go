@@ -30,6 +30,7 @@ type Camera struct {
 }
 type Result struct {
 	Devices      []Camera
+	Unconfirmed  []WSResponse
 	Sent, Failed int
 	Warnings     []string
 	Diagnostics  []string
@@ -71,6 +72,10 @@ func correlation(id string) string {
 }
 
 func parsePacket(data []byte, id, anyID, source string) ([]Camera, string) {
+	return parseWithReport(data, id, anyID, source, nil)
+}
+
+func parseWithReport(data []byte, id, anyID, source string, stats *packetStats) ([]Camera, string) {
 	if len(data) >= 8 && string(data[4:8]) == "DHIP" {
 		list := parseDahua(data)
 		if len(list) == 0 {
@@ -193,6 +198,9 @@ func parsePacket(data []byte, id, anyID, source string) ([]Camera, string) {
 		}
 	}
 	if !knownMatch {
+		if stats != nil {
+			stats.unconfirmed.observe(source, matches)
+		}
 		return nil, "WS · нет признаков ONVIF"
 	}
 	if len(found) == 0 {
@@ -378,7 +386,7 @@ func receiveReport(c *net.UDPConn, until time.Time, id, anyID string, emit func(
 			continue
 		}
 		packets++
-		list, kind := parsePacket(buf[:n], id, anyID, peer.IP.String())
+		list, kind := parseWithReport(buf[:n], id, anyID, peer.IP.String(), stats)
 		if stats != nil {
 			stats.add(peer, kind)
 		}
@@ -416,7 +424,7 @@ func sweep(c *net.UDPConn, list []netip.Addr, id string) {
 	}
 }
 
-func probe(n Network, emit func(Camera), warn, diag func(string)) bool {
+func probe(n Network, emit func(Camera), warn, diag func(string), inventory func(wsInventory)) bool {
 	report := func(protocol string, e error) { warn(n.Name + " · " + protocol + " · " + e.Error()) }
 	ip := net.ParseIP(n.IP).To4()
 	c, e := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
@@ -437,6 +445,7 @@ func probe(n Network, emit func(Camera), warn, diag func(string)) bool {
 	read := func(conn *net.UDPConn) {
 		stats := newPacketStats()
 		packets, matched := receiveReport(conn, until, id, anyID, emit, stats)
+		inventory(stats.unconfirmed)
 		if packets > 0 {
 			diag(n.Name + " · разбор UDP " + strconv.Itoa(conn.LocalAddr().(*net.UDPAddr).Port) + " · " + stats.summary())
 		}
@@ -553,6 +562,7 @@ func search(ranges []string) (Result, error) {
 	}
 	nets := networks()
 	seen := map[string]Camera{}
+	unconfirmed := wsInventory{}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	emit := func(dev Camera) {
@@ -582,7 +592,7 @@ func search(ranges []string) (Result, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sent := probe(nic, emit, func(message string) { mu.Lock(); result.Warnings = append(result.Warnings, message); mu.Unlock() }, func(message string) { mu.Lock(); result.Diagnostics = append(result.Diagnostics, message); mu.Unlock() })
+			sent := probe(nic, emit, func(message string) { mu.Lock(); result.Warnings = append(result.Warnings, message); mu.Unlock() }, func(message string) { mu.Lock(); result.Diagnostics = append(result.Diagnostics, message); mu.Unlock() }, func(batch wsInventory) { mu.Lock(); defer mu.Unlock(); unconfirmed.merge(batch) })
 			mu.Lock()
 			defer mu.Unlock()
 			if sent {
@@ -598,8 +608,13 @@ func search(ranges []string) (Result, error) {
 	}
 	wg.Wait()
 	for _, dev := range seen {
+		if u, e := url.Parse(dev.URL); e == nil {
+			delete(unconfirmed, u.Hostname())
+		}
+		delete(unconfirmed, dev.ReportedIP)
 		result.Devices = append(result.Devices, dev)
 	}
+	result.Unconfirmed = unconfirmed.rows()
 	sort.Slice(result.Devices, func(i, j int) bool {
 		a, b := result.Devices[i], result.Devices[j]
 		return a.URL+a.Source+a.MAC < b.URL+b.Source+b.MAC
@@ -609,11 +624,14 @@ func search(ranges []string) (Result, error) {
 
 // Log only aggregate counts, without addresses, identifiers or packet contents.
 type packetStats struct {
-	sources map[string]bool
-	kinds   map[string]int
+	unconfirmed wsInventory
+	sources     map[string]bool
+	kinds       map[string]int
 }
 
-func newPacketStats() *packetStats { return &packetStats{map[string]bool{}, map[string]int{}} }
+func newPacketStats() *packetStats {
+	return &packetStats{wsInventory{}, map[string]bool{}, map[string]int{}}
+}
 func (s *packetStats) add(peer *net.UDPAddr, kind string) {
 	if len(s.sources) < 1024 {
 		s.sources[peer.IP.String()] = true
