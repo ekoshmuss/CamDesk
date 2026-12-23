@@ -1,0 +1,88 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CamDesk · Камеры</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f9;color:#182e46;font:15px/1.5 "Segoe UI",Arial,sans-serif}
+header{background:#122941;color:white}nav,main{max-width:1180px;margin:auto;padding:0 32px}nav,.row{display:flex;align-items:center;gap:12px}nav{height:72px}nav strong{font-size:22px;letter-spacing:-.6px}nav small{color:#a1bdcd}nav button{margin-left:auto;color:white;border-color:#496079;background:none}
+h1{margin:30px 0 20px;font-size:30px}h2{font-size:19px;margin:0 0 16px}article,aside{background:white;border:1px solid #dbe3ec;border-radius:15px;padding:24px}section{display:grid;grid-template-columns:1.2fr 1fr;gap:20px;align-items:start}button,input,textarea{font:inherit;color:inherit;padding:10px 14px;border-radius:8px;border:1px solid #cad6e1;background:white;min-width:0}button{cursor:pointer;font-weight:600}button:hover{filter:brightness(.94)}button:disabled{opacity:.48;cursor:default}.primary{background:#086b63;color:white;border-color:#086b63}
+p,small,label{color:#51677e}label{display:block;font-size:14px;margin:12px 0}input,textarea{display:block;width:100%;margin-top:4px}summary{cursor:pointer;font-weight:600}details{margin:18px 0}hr{border:none;border-top:1px solid #e3eaf0;margin:22px 0}
+#list button{width:100%;text-align:left;margin-top:9px;overflow-wrap:anywhere}#list small{display:block;font-weight:400}.selected{background:#ecfaf7;border-color:#088478}.empty{text-align:center;padding:40px 12px;background:#f7f9fc;border-radius:10px}#target,#info{overflow-wrap:anywhere}#status{padding:13px 16px;border-radius:9px;background:#ddf2ed;margin-bottom:18px}#status.bad{background:#ffece5;color:#8e3515}.row{flex-wrap:wrap}#info{white-space:pre-line}#count{margin-left:auto}footer{padding:24px 0;color:#60758a} @media(max-width:850px){section{grid-template-columns:1fr}nav,main{padding:0 15px}}
+</style>
+<header><nav><svg width="34" height="34" viewBox="0 0 36 36" fill="none" stroke="#66e2c7" stroke-width="3"><rect x="2" y="7" width="32" height="22" rx="6"/><circle cx="18" cy="18" r="7"/></svg><strong>CamDesk</strong><small>ONVIF</small><button id="exit">Завершить</button></nav></header>
+<main><h1>Управление камерами</h1><div id="status" role="status">Запустите поиск или добавьте адреса камер из доступных подсетей.</div>
+<section><article><div class="row"><button class="primary" id="scan">Поиск камер</button><small id="count">0 устройств</small></div>
+<p>Поиск длится 3 секунды на всех подключённых IPv4-интерфейсах. Через маршрутизатор добавляйте адреса вручную.</p>
+<details open><summary>Добавить по адресу или списком</summary><textarea id="urls" rows="3" placeholder="https://192.168.1.10&#10;http://10.1.2.15:8080/onvif/device_service"></textarea><small>По одному адресу в строке. По умолчанию HTTPS.</small><div class="row"><button id="add">Добавить</button><button id="import">Импорт TXT</button><input type="file" id="file" accept=".txt" style="display:none"></div></details>
+<hr><div id="list"><p class="empty">Здесь появятся адреса камер</p></div></article>
+<aside><h2>Подключение</h2><p id="target">Выберите камеру в списке</p>
+<div id="login" hidden><label>Пользователь ONVIF<input id="user" autocomplete="off"></label><label>Текущий пароль<input id="pass" type="password" autocomplete="off"></label><button id="read" class="primary">Определить камеру</button></div>
+<div id="settings" hidden><hr><h2>Устройство</h2><p id="info"></p><hr>
+<h2>Статический IPv4</h2><button id="load">Получить сетевые параметры</button>
+<div id="network" hidden><p id="nic"></p><label>Новый IP-адрес<input id="ip"></label><label>Префикс сети (24 для 255.255.255.0)<input type="number" id="prefix" min="1" max="30"></label><small>DHCP отключится. Шлюз не изменится. Проверьте, что адрес свободен и у вас есть доступ к новой сети.</small><p><button id="apply">Изменить IP</button></p></div>
+<hr><h2>Пароль администратора</h2><small>Для текущей учётной записи ONVIF. Требуется доверенный HTTPS.</small>
+<label>Новый пароль<input id="next" type="password" autocomplete="new-password"></label><label>Повторите пароль<input id="repeat" type="password" autocomplete="new-password"></label><button id="change">Изменить пароль</button></div></aside></section>
+<footer>Список хранится до обновления страницы. Для остановки приложения нажмите «Завершить».</footer></main>
+<script>
+const $=id=>document.getElementById(id),key=location.hash.slice(1),cams=new Map()
+let current='',adapter
+function statusMsg(s,bad=false){$('status').textContent=s;$('status').className=bad?'bad':''}
+async function api(op,data={}){
+ const r=await fetch(op==='exit'?'/exit':'/api',{method:'POST',headers:{'X-Key':key,'Content-Type':'application/json'},body:JSON.stringify({op,...data})})
+ if(!r.ok)throw Error('Откройте ссылку из окна CamDesk.')
+ const result=await r.json();if(result?.error)throw Error(result.error);return result
+}
+const camera=(op,data={})=>api(op,{url:current,user:$('user').value,password:$('pass').value,...data})
+function action(id,fn){$(id).onclick=async()=>{
+ const controls=document.querySelectorAll('button,input,textarea')
+ controls.forEach(x=>x.disabled=true);statusMsg('Выполняется запрос…')
+ try{await fn()}catch(e){statusMsg(e.message,true)}finally{controls.forEach(x=>x.disabled=false)}
+}}
+function draw(){
+ $('list').replaceChildren();$('count').textContent='Адресов · '+cams.size
+ cams.forEach((name,url)=>{
+ let b=document.createElement('button'),s=document.createElement('small')
+ b.textContent=name||new URL(url).host;s.textContent=url;b.append(s)
+ if(current===url)b.className='selected'
+ b.onclick=()=>select(url);$('list').append(b)
+ })
+}
+function reset(){ $('settings').hidden=$('network').hidden=true;$('next').value=$('repeat').value='';adapter=null }
+function select(url){current=url;reset();$('pass').value=$('user').value='';$('target').textContent=url;$('login').hidden=false;draw()
+ statusMsg(url.startsWith('http:')?'HTTP без шифрования. Используйте только в доверенной сети. Проверьте адрес перед входом.':'Проверьте адрес камеры перед входом.')}
+$('user').oninput=$('pass').oninput=reset
+action('scan',async()=>{
+ const found=await api('discover');found.forEach(u=>{if(!cams.has(u))cams.set(u,'')});draw()
+ statusMsg('Получено адресов ONVIF · '+found.length+(found.length?' . Выберите камеру.':' . Проверьте настройки обнаружения или добавьте IP вручную.'))
+})
+async function add(){
+ const lines=$('urls').value.trim().split(/\s+/).filter(Boolean)
+ if(!lines.length)throw Error('Введите адрес камеры.')
+ const urls=[];for(let url of lines)urls.push(await api('add',{url}))
+ urls.forEach(u=>{if(!cams.has(u))cams.set(u,'')});$('urls').value='';select(urls[0])
+}
+action('add',add)
+$('import').onclick=()=>$('file').click()
+$('file').onchange=async()=>{if($('file').files.length){$('urls').value=await $('file').files[0].text();$('file').value='';$('add').click()}}
+action('read',async()=>{
+ reset();let d=await camera('info');cams.set(current,[d.brand,d.model].join(' '));draw()
+ $('info').textContent=['Производитель · '+d.brand,'Модель · '+d.model,'Серийный номер · '+d.serial,'Прошивка · '+d.firmware].join('\n')
+ $('settings').hidden=false;statusMsg('Сведения получены. Для изменений нужны права администратора.')
+})
+action('load',async()=>{
+ $('network').hidden=true;let a=await camera('interfaces')
+ if(a.length!==1)throw Error('Не удалось однозначно выбрать интерфейс с текущим адресом.')
+ adapter=a[0];$('nic').textContent=adapter.Name+' · '+adapter.Address+'/'+adapter.Prefix
+ $('prefix').value=adapter.Prefix;$('ip').value='';$('network').hidden=false;statusMsg('Параметры получены.')
+})
+action('apply',async()=>{
+ let address=$('ip').value.trim(),prefix=Number($('prefix').value)
+ if(!confirm('Изменить '+current+' на '+address+'/'+prefix+' и отключить DHCP? Связь может прерваться.'))return statusMsg('Отменено.')
+ let url=await camera('ip',{address,prefix,token:adapter.Token,old:adapter.Address})
+ cams.delete(current);cams.set(url,'');select(url);statusMsg('Камера приняла адрес. Проверьте подключение по '+url)
+})
+action('change',async()=>{
+ if($('next').value!==$('repeat').value)throw Error('Пароли не совпадают.')
+ if(!confirm('Сменить пароль пользователя '+$('user').value+' на '+current+'? Обновите пароль в регистраторе.'))return statusMsg('Отменено.')
+ let msg=await camera('password',{new:$('next').value});select(current);statusMsg(msg)
+})
+action('exit',async()=>{await api('exit');document.body.textContent='CamDesk завершён. Закройте вкладку.'})
+</script></html>
