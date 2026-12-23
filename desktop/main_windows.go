@@ -127,6 +127,9 @@ func main() {
 		width = 1110
 		height = 710
 	}
+	if !single(profile, title) {
+		return
+	}
 	w := web.NewWithOptions(web.WebViewOptions{AutoFocus: true, DataPath: filepath.Join(root, "CamDeskPreview", profile), WindowOptions: web.WindowOptions{Title: title, Width: uint(width), Height: uint(height), Center: true}})
 	if w == nil {
 		msg("Установите Microsoft Edge WebView2 Runtime и повторите запуск.")
